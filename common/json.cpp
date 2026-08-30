@@ -209,6 +209,18 @@ common_json common_json::parse(const std::string & text) {
     }
 }
 
+common_json common_json::from_cbor(const std::vector<uint8_t> & bytes) {
+    return guard([&] {
+        common_json out;
+        as_json(&out) = ordered_json::from_cbor(bytes);
+        return out;
+    });
+}
+
+std::vector<uint8_t> common_json::to_cbor(const common_json & value) {
+    return guard([&] { return ordered_json::to_cbor(as_json(&value)); });
+}
+
 common_json common_json::parse_no_throw(const std::string & text) {
     common_json out;
     as_json(&out) = ordered_json::parse(text, nullptr, false);
@@ -247,6 +259,12 @@ common_json common_json::object(std::initializer_list<common_json_item> items) {
     return common_json(items);
 }
 
+common_json common_json::binary(const std::vector<uint8_t> & bytes) {
+    common_json out;
+    as_json(&out) = ordered_json::binary(bytes);
+    return out;
+}
+
 common_json common_json::make(const common_json_value & val) {
     return common_json(val);
 }
@@ -256,9 +274,17 @@ bool common_json::is_object()         const { return as_json(this).is_object(); 
 bool common_json::is_array()          const { return as_json(this).is_array(); }
 bool common_json::is_string()         const { return as_json(this).is_string(); }
 bool common_json::is_boolean()        const { return as_json(this).is_boolean(); }
+bool common_json::is_binary()         const { return as_json(this).is_binary(); }
 bool common_json::is_number()         const { return as_json(this).is_number(); }
 bool common_json::is_number_integer() const { return as_json(this).is_number_integer(); }
 bool common_json::is_number_float()   const { return as_json(this).is_number_float(); }
+
+std::vector<uint8_t> common_json::get_binary() const {
+    return guard([&] {
+        const auto & bytes = as_json(this).get_binary();
+        return std::vector<uint8_t>(bytes.begin(), bytes.end());
+    });
+}
 
 bool   common_json::empty() const { return as_json(this).empty(); }
 size_t common_json::size()  const { return as_json(this).size(); }
@@ -418,6 +444,7 @@ COMMON_JSON_GET(std::vector<float>)
 COMMON_JSON_GET(std::vector<std::string>)
 COMMON_JSON_GET(std::set<std::string>)
 COMMON_JSON_GET(std::vector<int>)
+COMMON_JSON_GET(std::vector<unsigned int>)
 COMMON_JSON_GET(std::vector<size_t>)
 COMMON_JSON_GET(std::unordered_map<std::string, size_t>)
 

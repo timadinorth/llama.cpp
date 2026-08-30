@@ -100,6 +100,17 @@ LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value
 // chain multiple trained NextN heads. Default 0 (first head).
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+// Controls QSA top-k handling for multi-step MTP decoding. NORMAL computes a
+// fresh selection, CAPTURE also saves it per sequence, and REUSE reads the
+// saved selection while still updating the indexer key cache.
+enum llama_mtp_qsa_mode : int32_t {
+    LLAMA_MTP_QSA_MODE_NORMAL  = 0,
+    LLAMA_MTP_QSA_MODE_CAPTURE = 1,
+    LLAMA_MTP_QSA_MODE_REUSE   = 2,
+};
+
+LLAMA_API void llama_set_mtp_qsa_mode(struct llama_context * ctx, enum llama_mtp_qsa_mode mode);
+
 // mirrors:
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
@@ -115,6 +126,84 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+//
+// Experimental MoE routing profiler
+//
+
+enum llama_moe_profile_phase : uint8_t {
+    LLAMA_MOE_PROFILE_PHASE_PREFILL,
+    LLAMA_MOE_PROFILE_PHASE_TARGET_DECODE,
+    LLAMA_MOE_PROFILE_PHASE_TARGET_VERIFY,
+    LLAMA_MOE_PROFILE_PHASE_DRAFT_DECODE,
+    LLAMA_MOE_PROFILE_PHASE_OTHER,
+};
+
+struct llama_moe_profile_token_meta {
+    uint64_t physical_token_id;
+    int32_t position;
+    llama_moe_profile_phase phase;
+    const llama_seq_id * seq_ids;
+    uint32_t n_seq_ids;
+    const uint64_t * request_instance_ids;
+    uint32_t n_request_instance_ids;
+};
+
+struct llama_moe_profile_route_data {
+    int32_t layer_id;
+    int32_t n_tokens;
+    int32_t n_expert;
+    int32_t n_expert_used;
+    const uint32_t * token_ordinals;
+    const uint32_t * selected_expert_ids;
+    const float * dispatch_weights;
+};
+
+struct llama_moe_profile_ubatch_frame {
+    uint64_t graph_execution_id;
+    uint64_t ubatch_id;
+    uint64_t model_context_id;
+    const llama_moe_profile_token_meta * tokens;
+    uint32_t n_tokens;
+    const llama_moe_profile_route_data * routes;
+    uint32_t n_routes;
+};
+
+typedef bool (*llama_moe_profile_callback)(
+        const llama_moe_profile_ubatch_frame * frame,
+        void * user_data);
+
+struct llama_moe_profile_params {
+    uint64_t model_context_id;
+    bool capture_dispatch_weights;
+    uint32_t staging_buffer_count;
+    uint64_t initial_graph_execution_id;
+    uint64_t initial_ubatch_id;
+    llama_moe_profile_callback callback;
+    void * user_data;
+};
+
+// Configuring a context rebuilds its reusable graph. Passing nullptr disables capture.
+LLAMA_API bool llama_moe_profile_configure(
+        struct llama_context * ctx,
+        const llama_moe_profile_params * params);
+
+// Metadata is copied and consumed by the next llama_decode() call.
+LLAMA_API bool llama_moe_profile_set_batch_meta(
+        struct llama_context * ctx,
+        const llama_moe_profile_token_meta * tokens,
+        uint32_t n_tokens);
+
+struct llama_moe_profile_perf_data {
+    uint64_t graph_execution_count;
+    uint64_t synchronization_count;
+    uint64_t d2h_bytes;
+    uint64_t capture_time_us;
+    uint64_t staging_ordinary_ram_peak_bytes;
+};
+
+LLAMA_API llama_moe_profile_perf_data llama_moe_profile_perf(
+        const struct llama_context * ctx);
 
 //
 // model/context data extraction

@@ -809,6 +809,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    bool moe_profile_enabled = false;
+    bool moe_profile_weights = false;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -870,10 +873,16 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_qsa_mode != other.cparams.mtp_qsa_mode) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            moe_profile_enabled             == other.moe_profile_enabled             &&
+            moe_profile_weights             == other.moe_profile_weights             &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -887,6 +896,14 @@ struct llm_graph_fused_node {
     llm_fused_op op;
     ggml_tensor * tensor;
     int il;
+};
+
+struct llm_moe_route_output {
+    int32_t layer_id;
+    int32_t n_expert;
+    int32_t n_expert_used;
+    ggml_tensor * selected_experts;
+    ggml_tensor * dispatch_weights;
 };
 
 class llm_graph_result {
@@ -926,6 +943,11 @@ public:
 
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
+    void add_moe_route_output(llm_moe_route_output output);
+    const std::vector<llm_moe_route_output> & get_moe_route_outputs() const { return moe_route_outputs; }
+    ggml_tensor * get_moe_packed_experts() const { return t_moe_packed_experts; }
+    ggml_tensor * get_moe_packed_weights() const { return t_moe_packed_weights; }
+
     void set_params(const llm_graph_params & params);
 
     // important graph nodes
@@ -935,6 +957,8 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_moe_packed_experts = nullptr;
+    ggml_tensor * t_moe_packed_weights = nullptr;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -945,6 +969,7 @@ public:
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
+    std::vector<llm_moe_route_output> moe_route_outputs;
 
     ggml_context_ptr ctx_compute;
 
@@ -1031,6 +1056,9 @@ struct llm_graph_context {
     const llm_graph_cb & cb_func;
 
     llm_graph_result * res;
+
+    const bool moe_profile_enabled;
+    const bool moe_profile_weights;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;

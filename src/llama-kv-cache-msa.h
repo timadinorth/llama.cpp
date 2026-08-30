@@ -27,7 +27,8 @@ public:
                llama_swa_type   swa_type,
         const layer_filter_cb & filter,
         const layer_filter_cb & filter_idx,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                     uint32_t   qsa_topk_reuse_width = 0);
 
     ~llama_kv_cache_msa() = default;
 
@@ -66,6 +67,7 @@ public:
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_idx () const;
+    ggml_tensor * get_qsa_topk_reuse() const;
 
     uint32_t       get_n_pad()    const { return n_pad; }
     uint32_t       get_n_seq_max() const { return n_seq_max; }
@@ -85,6 +87,9 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_idx;
+
+    ggml_tensor * qsa_topk_reuse = nullptr; // F32 [max_width, n_seq_max]
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> qsa_topk_ctxs_bufs;
 };
 
 class llama_kv_cache_msa_context : public llama_memory_context_i {
@@ -125,6 +130,21 @@ public:
 
     const llama_kv_cache_context * get_base() const;
     const llama_kv_cache_context * get_idx () const;
+    ggml_tensor * get_qsa_topk_reuse() const;
+
+    // streams in the current ubatch's cache slot info
+    uint32_t get_n_stream() const;
+
+    // Qwen QSA block-compressed sparse-attention layout over the synchronized
+    // base/indexer cache cells.
+    void set_input_qsa(
+            ggml_tensor * cell_blk,
+            ggml_tensor * blk_cells,
+            ggml_tensor * blk_pos,
+            ggml_tensor * bias,
+            const llama_ubatch * ubatch,
+            uint32_t ratio,
+            bool blk_bias) const;
 
     // max position currently present in the cache plus one, padded MSA blocks are defined over token positions
     // so the block-selection tensors are sized by this value rather than by the number of cells
@@ -144,6 +164,7 @@ private:
     // the index of the next ubatch to process
     size_t i_next = 0;
 
+    const std::vector<uint32_t> ns_ubatch;
     std::vector<llama_ubatch> ubatches;
 
     const llama_memory_context_ptr ctx_base;

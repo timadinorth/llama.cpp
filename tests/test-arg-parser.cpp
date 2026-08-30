@@ -174,6 +174,36 @@ static void test(void) {
 
     printf("test-arg-parser: test invalid usage\n\n");
 
+    {
+        common_params profile_params;
+        argv = {"llama-server", "--expert-usage", "summary"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), profile_params, LLAMA_EXAMPLE_SERVER));
+
+        argv = {
+            "llama-server", "--expert-usage", "trace", "--expert-usage-output", "/tmp/profile",
+            "--expert-usage-format", "jsonl", "--expert-usage-weights", "off",
+            "--expert-usage-sample-rate", "0.5", "--expert-usage-staging-buffers", "2",
+            "--expert-usage-model-fingerprint", "target=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        };
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), profile_params, LLAMA_EXAMPLE_SERVER));
+        assert(profile_params.moe_profile.mode == COMMON_MOE_PROFILE_MODE_TRACE);
+        assert(profile_params.moe_profile.format == COMMON_MOE_PROFILE_FORMAT_JSONL);
+        assert(!profile_params.moe_profile.weights);
+        assert(profile_params.moe_profile.sample_rate == 0.5);
+        assert(profile_params.moe_profile.staging_buffers == 2);
+        assert(profile_params.moe_profile.model_fingerprints.at("target") ==
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        common_params invalid_profile_params;
+        argv = {"llama-server", "--expert-usage", "trace", "--expert-usage-output", "/tmp/profile",
+                "--expert-usage-sample-rate", "1.1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_profile_params, LLAMA_EXAMPLE_SERVER));
+
+        common_params invalid_fingerprint_params;
+        argv = {"llama-server", "--expert-usage-model-fingerprint", "target=not-a-hash"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_fingerprint_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     // missing value
     argv = {"binary_name", "-m"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));

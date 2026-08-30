@@ -1323,6 +1323,8 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_moe_packed_experts = nullptr;
+    t_moe_packed_weights = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1336,6 +1338,7 @@ void llm_graph_result::reset() {
 
     inputs.clear();
     fused_nodes.clear();
+    moe_route_outputs.clear();
 
     buf_compute_meta.resize(ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false));
 
@@ -1368,6 +1371,34 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
+    }
+    for (const llm_moe_route_output & output : moe_route_outputs) {
+        if (ggml_nelements(output.selected_experts) == 0) {
+            continue;
+        }
+        ggml_tensor * experts = ggml_cont_1d(
+                ctx_compute.get(), output.selected_experts, ggml_nelements(output.selected_experts));
+        t_moe_packed_experts = t_moe_packed_experts == nullptr ? experts :
+                ggml_concat(ctx_compute.get(), t_moe_packed_experts, experts, 0);
+        if (output.dispatch_weights != nullptr) {
+            ggml_tensor * weights = ggml_cont_1d(
+                    ctx_compute.get(), output.dispatch_weights, ggml_nelements(output.dispatch_weights));
+            if (weights->type != GGML_TYPE_F32) {
+                weights = ggml_cast(ctx_compute.get(), weights, GGML_TYPE_F32);
+            }
+            t_moe_packed_weights = t_moe_packed_weights == nullptr ? weights :
+                    ggml_concat(ctx_compute.get(), t_moe_packed_weights, weights, 0);
+        }
+    }
+    if (t_moe_packed_experts != nullptr) {
+        ggml_set_name(t_moe_packed_experts, "moe_packed_experts");
+        ggml_set_output(t_moe_packed_experts);
+        ggml_build_forward_expand(gf, t_moe_packed_experts);
+    }
+    if (t_moe_packed_weights != nullptr) {
+        ggml_set_name(t_moe_packed_weights, "moe_packed_weights");
+        ggml_set_output(t_moe_packed_weights);
+        ggml_build_forward_expand(gf, t_moe_packed_weights);
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -1441,6 +1472,10 @@ void llm_graph_result::add_fused_node(llm_graph_fused_node result) {
     fused_nodes.push_back(result);
 }
 
+void llm_graph_result::add_moe_route_output(llm_moe_route_output output) {
+    moe_route_outputs.push_back(output);
+}
+
 void llm_graph_result::set_params(const llm_graph_params & params) {
     this->params = params;
 }
@@ -1489,6 +1524,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
+    moe_profile_enabled(params.moe_profile_enabled),
+    moe_profile_weights(params.moe_profile_weights),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
@@ -2113,6 +2150,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
+    if (moe_profile_enabled) {
+        res->add_moe_route_output({
+            il,
+            int32_t(n_expert),
+            int32_t(n_expert_used),
+            selected_experts,
+            moe_profile_weights ? weights : nullptr,
+        });
+    }
+
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
@@ -2139,158 +2186,177 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(ids_cold, "ffn_moe_ids_cold", il);
     }
 
-    auto mm_id_exps = [&](ggml_tensor * w_hot, ggml_tensor * w_cold, ggml_tensor * x, ggml_tensor * s) {
-        if (!split_exps) {
-            return build_lora_mm_id(w_hot, x, selected_experts, s);
-        }
-        ggml_tensor * o_hot  = build_lora_mm_id(w_hot,  x, ids_hot,  s, n_hot);
-        ggml_tensor * o_cold = build_lora_mm_id(w_cold, x, ids_cold, s, n_cold);
-        return ggml_add(ctx0, o_hot, o_cold);
-    };
-
+    // each branch runs its own gate_up, activation and down. for a given rank exactly one
+    // branch holds real weights and the other holds zeros, and silu(0)*0 is 0, so the sum is
+    // unchanged. keeping the activation inside the branch leaves the cold side as one CPU island.
+    ggml_tensor * const branch_in = cur;
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
-    if (gate_up_exps) {
-        // merged gate_up path: one mul_mat_id, then split into gate and up views
-        // when the experts are split, up_exps_cold carries the merged cold tensor
-        ggml_tensor * gate_up = mm_id_exps(gate_up_exps, up_exps_cold, cur, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
-        cb(gate_up, "ffn_moe_gate_up", il);
+    auto build_branch = [&](ggml_tensor * w_gate_up, ggml_tensor * w_up, ggml_tensor * w_gate,
+                            ggml_tensor * w_down, ggml_tensor * br_ids, int32_t br_mask) {
+        cur = branch_in;
+        up = nullptr;
 
-        if (up_exps_s) {
-            cb(gate_up, "ffn_moe_gate_up_scaled", il);
-        }
+        if (w_gate_up) {
+            // merged gate_up path: one mul_mat_id, then split into gate and up views
+            // when the experts are split, up_exps_cold carries the merged cold tensor
+            ggml_tensor * gate_up = build_lora_mm_id(w_gate_up, cur, br_ids, up_exps_s, br_mask); // [n_ff*2, n_expert_used, n_tokens]
+            cb(gate_up, "ffn_moe_gate_up", il);
 
-        if (gate_up_exps_b) {
-            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
-            cb(gate_up, "ffn_moe_gate_up_biased", il);
-        }
-
-        const int64_t n_ff = gate_up->ne[0] / 2;
-        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
-        cb(cur, "ffn_moe_gate", il);
-        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
-        cb(up, "ffn_moe_up", il);
-    } else {
-        // separate gate and up path
-        up = mm_id_exps(up_exps, up_exps_cold, cur, up_exps_s); // [n_ff, n_expert_used, n_tokens]
-        cb(up, "ffn_moe_up", il);
-
-        if (up_exps_s) {
-            cb(up, "ffn_moe_up_scaled", il);
-        }
-
-        if (up_exps_b) {
-            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
-            cb(up, "ffn_moe_up_biased", il);
-        }
-
-        if (gate_exps) {
-            cur = mm_id_exps(gate_exps, gate_exps_cold, cur, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
-            cb(cur, "ffn_moe_gate", il);
-        } else {
-            cur = up;
-        }
-
-        if (gate_exps_s) {
-            cb(cur, "ffn_moe_gate_scaled", il);
-        }
-
-        if (gate_exps_b) {
-            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
-            cb(cur, "ffn_moe_gate_biased", il);
-        }
-    }
-
-    const bool has_gate = gate_exps || gate_up_exps;
-
-    switch (type_op) {
-        case LLM_FFN_SILU:
-            if (gate_exps) {
-                if (il >= 0) {
-                    const float limit = hparams.swiglu_clamp_exp[il];
-                    constexpr float eps = 1e-6f;
-                    if (limit > eps) {
-                        up = ggml_clamp(ctx0, up, -limit, limit);
-                        cb(up, "ffn_moe_up_clamped", il);
-
-                        if (arch == LLM_ARCH_DEEPSEEK4 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
-                            cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
-                            cb(cur, "ffn_moe_gate_clamped", il);
-                            cur = ggml_swiglu_split(ctx0, cur, up);
-                        } else {
-                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
-                            cb(gate_act, "ffn_moe_silu", il);
-                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
-                            cb(gate_act, "ffn_moe_silu_clamped", il);
-                            cur = ggml_mul(ctx0, gate_act, up);
-                        }
-                        cb(cur, "ffn_moe_swiglu_limited", il);
-                        break;
-                    }
-                }
+            if (up_exps_s) {
+                cb(gate_up, "ffn_moe_gate_up_scaled", il);
             }
 
-            if (has_gate) {
-                cur = ggml_swiglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_swiglu", il);
-            } else {
-                cur = ggml_silu(ctx0, cur);
-                cb(cur, "ffn_moe_silu", il);
-            } break;
-        case LLM_FFN_SITU:
-            {
-                // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
-                GGML_ASSERT(has_gate);
-                const float beta = hparams.situ_beta;
-                const float lb   = hparams.situ_linear_beta;
+            if (gate_up_exps_b) {
+                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
+                cb(gate_up, "ffn_moe_gate_up_biased", il);
+            }
 
-                ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
-                if (lb > 0.0f) {
-                    up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+            const int64_t n_ff = gate_up->ne[0] / 2;
+            cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+            cb(cur, "ffn_moe_gate", il);
+            up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+            cb(up, "ffn_moe_up", il);
+        } else {
+            // separate gate and up path
+            up = build_lora_mm_id(w_up, cur, br_ids, up_exps_s, br_mask); // [n_ff, n_expert_used, n_tokens]
+            cb(up, "ffn_moe_up", il);
+
+            if (up_exps_s) {
+                cb(up, "ffn_moe_up_scaled", il);
+            }
+
+            if (up_exps_b) {
+                up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+                cb(up, "ffn_moe_up_biased", il);
+            }
+
+            if (w_gate) {
+                cur = build_lora_mm_id(w_gate, cur, br_ids, gate_exps_s, br_mask); // [n_ff, n_expert_used, n_tokens]
+                cb(cur, "ffn_moe_gate", il);
+            } else {
+                cur = up;
+            }
+
+            if (gate_exps_s) {
+                cb(cur, "ffn_moe_gate_scaled", il);
+            }
+
+            if (gate_exps_b) {
+                cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
+                cb(cur, "ffn_moe_gate_biased", il);
+            }
+        }
+
+        const bool has_gate = w_gate || w_gate_up;
+
+        switch (type_op) {
+            case LLM_FFN_SILU:
+                if (w_gate) {
+                    if (il >= 0) {
+                        const float limit = hparams.swiglu_clamp_exp[il];
+                        constexpr float eps = 1e-6f;
+                        if (limit > eps) {
+                            up = ggml_clamp(ctx0, up, -limit, limit);
+                            cb(up, "ffn_moe_up_clamped", il);
+
+                            if (arch == LLM_ARCH_DEEPSEEK4 || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
+                                cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
+                                cb(cur, "ffn_moe_gate_clamped", il);
+                                cur = ggml_swiglu_split(ctx0, cur, up);
+                            } else {
+                                ggml_tensor * gate_act = ggml_silu(ctx0, cur);
+                                cb(gate_act, "ffn_moe_silu", il);
+                                gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                                cb(gate_act, "ffn_moe_silu_clamped", il);
+                                cur = ggml_mul(ctx0, gate_act, up);
+                            }
+                            cb(cur, "ffn_moe_swiglu_limited", il);
+                            break;
+                        }
+                    }
                 }
-                cur = ggml_mul(ctx0, act, up);
-                cb(cur, "ffn_moe_situ", il);
-            } break;
-        case LLM_FFN_GELU:
-            if (has_gate) {
-                cur = ggml_geglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_geglu", il);
-            } else {
-                cur = ggml_gelu(ctx0, cur);
-                cb(cur, "ffn_moe_gelu", il);
-            } break;
-        case LLM_FFN_SWIGLU_OAI_MOE:
-            {
-                // TODO: move to hparams?
-                constexpr float alpha = 1.702f;
-                constexpr float limit = 7.0f;
-                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
-                cb(cur, "ffn_moe_swiglu_oai", il);
-            } break;
-        case LLM_FFN_RELU:
-            if (has_gate) {
-                cur = ggml_reglu_split(ctx0, cur, up);
-                cb(cur, "ffn_moe_reglu", il);
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cb(cur, "ffn_moe_relu", il);
-            } break;
-        case LLM_FFN_RELU_SQR:
-            if (has_gate) {
-                // TODO: add support for gated squared relu
-                GGML_ABORT("fatal error: gated squared relu not implemented");
-            } else {
-                cur = ggml_relu(ctx0, cur);
-                cur = ggml_sqr(ctx0, cur);
-                cb(cur, "ffn_moe_relu_sqr", il);
-            } break;
-        default:
-            GGML_ABORT("fatal error");
-    }
 
-    experts = mm_id_exps(down_exps, down_exps_cold, cur, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+                if (has_gate) {
+                    cur = ggml_swiglu_split(ctx0, cur, up);
+                    cb(cur, "ffn_moe_swiglu", il);
+                } else {
+                    cur = ggml_silu(ctx0, cur);
+                    cb(cur, "ffn_moe_silu", il);
+                } break;
+            case LLM_FFN_SITU:
+                {
+                    // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+                    GGML_ASSERT(has_gate);
+                    const float beta = hparams.situ_beta;
+                    const float lb   = hparams.situ_linear_beta;
+
+                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                    if (lb > 0.0f) {
+                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                    }
+                    cur = ggml_mul(ctx0, act, up);
+                    cb(cur, "ffn_moe_situ", il);
+                } break;
+            case LLM_FFN_GELU:
+                if (has_gate) {
+                    cur = ggml_geglu_split(ctx0, cur, up);
+                    cb(cur, "ffn_moe_geglu", il);
+                } else {
+                    cur = ggml_gelu(ctx0, cur);
+                    cb(cur, "ffn_moe_gelu", il);
+                } break;
+            case LLM_FFN_SWIGLU_OAI_MOE:
+                {
+                    // TODO: move to hparams?
+                    constexpr float alpha = 1.702f;
+                    constexpr float limit = 7.0f;
+                    cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
+                    cb(cur, "ffn_moe_swiglu_oai", il);
+                } break;
+            case LLM_FFN_RELU:
+                if (has_gate) {
+                    cur = ggml_reglu_split(ctx0, cur, up);
+                    cb(cur, "ffn_moe_reglu", il);
+                } else {
+                    cur = ggml_relu(ctx0, cur);
+                    cb(cur, "ffn_moe_relu", il);
+                } break;
+            case LLM_FFN_RELU_SQR:
+                if (has_gate) {
+                    // TODO: add support for gated squared relu
+                    GGML_ABORT("fatal error: gated squared relu not implemented");
+                } else {
+                    cur = ggml_relu(ctx0, cur);
+                    cur = ggml_sqr(ctx0, cur);
+                    cb(cur, "ffn_moe_relu_sqr", il);
+                } break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+
+            experts = build_lora_mm_id(w_down, cur, br_ids, down_exps_s, br_mask); // [n_embd, n_expert_used, n_tokens]
+        return experts;
+    };
+
+    if (split_exps) {
+        // biases are indexed by the original expert numbering and are added once, outside the
+        // branches; the ones consumed inside would be counted twice
+        GGML_ASSERT(gate_up_exps_b == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
+                    "expert biases before the activation are not supported with split experts");
+
+        ggml_tensor * cold_gate_up = gate_up_exps ? up_exps_cold : nullptr;
+        ggml_tensor * cold_up      = gate_up_exps ? nullptr       : up_exps_cold;
+
+        ggml_tensor * hot  = build_branch(gate_up_exps, up_exps, gate_exps, down_exps, ids_hot, n_hot);
+        ggml_tensor * cold = build_branch(cold_gate_up, cold_up, gate_exps_cold, down_exps_cold, ids_cold, n_cold);
+
+        experts = ggml_add(ctx0, hot, cold);
+    } else {
+        experts = build_branch(gate_up_exps, up_exps, gate_exps, down_exps, selected_experts, -1);
+    }
     cb(experts, "ffn_moe_down", il);
 
     if (down_exps_s) {

@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-profile.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -1181,6 +1182,15 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_mtp_qsa_mode(enum llama_mtp_qsa_mode mode) {
+    // The mode changes graph structure only for Qwen3.8-Flash-Next. Keep other
+    // MTP architectures on one reusable graph instead of needlessly splitting
+    // their graph cache into capture/reuse variants.
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        cparams.mtp_qsa_mode = (int32_t) mode;
+    }
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1204,6 +1214,35 @@ void llama_context::set_warmup(bool value) {
 
     // warmups are usually with small batches, so no need to reserve
     //sched_need_reserve = true;
+}
+
+bool llama_context::moe_profile_configure(const llama_moe_profile_params * params) {
+    synchronize();
+    if (params == nullptr) {
+        moe_profile.reset();
+        balloc->set_track_source_indices(false);
+        sched_need_reserve = true;
+        return true;
+    }
+    try {
+        moe_profile = std::make_unique<llama_moe_profile_state>(*params);
+    } catch (const std::exception & exception) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, exception.what());
+        return false;
+    }
+    balloc->set_track_source_indices(true);
+    sched_need_reserve = true;
+    return true;
+}
+
+bool llama_context::moe_profile_set_batch_meta(
+        const llama_moe_profile_token_meta * tokens,
+        uint32_t n_tokens) {
+    return moe_profile != nullptr && moe_profile->set_batch_meta(tokens, n_tokens);
+}
+
+llama_moe_profile_perf_data llama_context::moe_profile_perf() const {
+    return moe_profile != nullptr ? moe_profile->perf() : llama_moe_profile_perf_data {};
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
@@ -1386,6 +1425,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
+        return nullptr;
+    }
+
+    if (moe_profile != nullptr && !moe_profile->capture(sched.get(), *res, ubatch)) {
+        LLAMA_LOG_ERROR("%s: failed to capture MoE routes: %s\n", __func__, moe_profile->error().c_str());
+        ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
@@ -1646,6 +1691,19 @@ int llama_context::decode(const llama_batch & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
     }
+
+    if (moe_profile != nullptr && !moe_profile->begin_batch(batch_inp.n_tokens)) {
+        LLAMA_LOG_ERROR("%s: invalid MoE profiler metadata: %s\n", __func__, moe_profile->error().c_str());
+        return -1;
+    }
+    struct moe_profile_batch_guard {
+        llama_moe_profile_state * state;
+        ~moe_profile_batch_guard() {
+            if (state != nullptr) {
+                state->end_batch();
+            }
+        }
+    } moe_profile_guard {moe_profile.get()};
 
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
@@ -2474,6 +2532,8 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.moe_profile_enabled =*/ moe_profile != nullptr,
+        /*.moe_profile_weights =*/ moe_profile != nullptr && moe_profile->capture_weights(),
     };
 }
 
@@ -3787,6 +3847,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+void llama_set_mtp_qsa_mode(llama_context * ctx, enum llama_mtp_qsa_mode mode) {
+    ctx->set_mtp_qsa_mode(mode);
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;
@@ -4217,4 +4281,21 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+bool llama_moe_profile_configure(
+        struct llama_context * ctx,
+        const llama_moe_profile_params * params) {
+    return ctx != nullptr && ctx->moe_profile_configure(params);
+}
+
+bool llama_moe_profile_set_batch_meta(
+        struct llama_context * ctx,
+        const llama_moe_profile_token_meta * tokens,
+        uint32_t n_tokens) {
+    return ctx != nullptr && ctx->moe_profile_set_batch_meta(tokens, n_tokens);
+}
+
+llama_moe_profile_perf_data llama_moe_profile_perf(const struct llama_context * ctx) {
+    return ctx != nullptr ? ctx->moe_profile_perf() : llama_moe_profile_perf_data {};
 }

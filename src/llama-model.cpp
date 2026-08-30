@@ -2207,6 +2207,33 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
+    // Qwen3.8-Flash-Next trains its MTP block with QSA. The draft context needs
+    // synchronized main K/V and indexer-key caches, but no recurrent state.
+    if (arch == LLM_ARCH_QWEN4EXP &&
+            params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+            hparams.n_layer_nextn > 0 &&
+            hparams.dsv4_compress_ratios[hparams.n_layer()] > 0) {
+        llama_kv_cache::layer_filter_cb filter_nextn =
+            [&](int32_t il) { return (uint32_t) il >= hparams.n_layer(); };
+
+        return new llama_kv_cache_msa(
+                *this,
+                params.type_k,
+                params.type_v,
+                !cparams.flash_attn,
+                cparams.offload_kqv,
+                cparams.kv_unified,
+                cparams.n_ctx_seq,
+                cparams.n_seq_max,
+                1,
+                0,
+                LLAMA_SWA_TYPE_NONE,
+                filter_nextn,
+                filter_nextn,
+                nullptr,
+                hparams.indexer_top_k + hparams.dsv4_compress_ratios[hparams.n_layer()] - 1);
+    }
+
     switch (arch) {
         // Models that need specific instantiation should be handled in the
         // switch statement
@@ -2430,7 +2457,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 const bool mtp_on_hybrid_qwen =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
-                     arch == LLM_ARCH_BAILINGMOE3);
+                     arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_QWEN4EXP);
 
                 const bool mtp_on_hybrid_nemotron =
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;

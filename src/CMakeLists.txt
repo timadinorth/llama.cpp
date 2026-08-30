@@ -37,6 +37,8 @@ add_library(llama
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp
+            llama-moe-profile.cpp
+            llama-moe-profile.h
             llama-quant.cpp
             llama-sampler.cpp
             llama-vocab.cpp

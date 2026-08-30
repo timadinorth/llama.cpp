@@ -2,6 +2,9 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace server_schema {
 
 //
@@ -522,6 +525,7 @@ task_params eval_llama_cmpl_schema(
     // Sampling parameter defaults are loaded from the global server context (but individual requests can still override them)
     params.sampling      = params_base.sampling;
     params.speculative   = params_base.speculative;
+    params.expert_usage  = params_base.moe_profile.mode;
     params.n_keep        = params_base.n_keep;
     params.n_predict     = params_base.n_predict;
     params.n_cache_reuse = params_base.n_cache_reuse;
@@ -544,6 +548,94 @@ task_params eval_llama_cmpl_schema(
     // eval all fields in the schema
     for (const auto & f : schema) {
         f->eval(ctx, data);
+    }
+
+    if (data.contains("expert_usage") && !data.at("expert_usage").is_null()) {
+        const std::string value = data.at("expert_usage").get<std::string>();
+        common_moe_profile_mode requested;
+        if (value == "off") {
+            requested = COMMON_MOE_PROFILE_MODE_OFF;
+        } else if (value == "summary") {
+            requested = COMMON_MOE_PROFILE_MODE_SUMMARY;
+        } else if (value == "trace") {
+            requested = COMMON_MOE_PROFILE_MODE_TRACE;
+        } else {
+            throw std::invalid_argument("Field 'expert_usage': expected off, summary, or trace");
+        }
+        if (requested > params_base.moe_profile.mode) {
+            throw std::invalid_argument("Field 'expert_usage': request cannot exceed the server profiling mode");
+        }
+        params.expert_usage = requested;
+    }
+
+    if (data.contains("expert_usage_labels") && !data.at("expert_usage_labels").is_null()) {
+        const json & labels = data.at("expert_usage_labels");
+        if (!labels.is_object()) {
+            throw std::invalid_argument("Field 'expert_usage_labels': expected an object");
+        }
+        auto read_string = [&](const char * name, std::string & output) {
+            if (labels.contains(name) && !labels.at(name).is_null()) {
+                output = labels.at(name).get<std::string>();
+            }
+        };
+        read_string("workload_id", params.expert_usage_labels.workload_id);
+        read_string("repository_id_hash", params.expert_usage_labels.repository_id_hash);
+        read_string("language", params.expert_usage_labels.language);
+        read_string("task_type", params.expert_usage_labels.task_type);
+        read_string("security_phase", params.expert_usage_labels.security_phase);
+        read_string("dataset_split", params.expert_usage_labels.dataset_split);
+        read_string("harness_version", params.expert_usage_labels.harness_version);
+        if (labels.contains("conversation_turn_index") && !labels.at("conversation_turn_index").is_null()) {
+            params.expert_usage_labels.conversation_turn_index = labels.at("conversation_turn_index").get<int32_t>();
+        }
+        auto validate_category = [](const char * name, const std::string & value, size_t max_length) {
+            if (value.size() > max_length || !std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+                    return std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.' || ch == ':' || ch == '+' || ch == '#';
+                })) {
+                throw std::invalid_argument(string_format(
+                        "Field 'expert_usage_labels.%s': expected a short categorical value", name));
+            }
+        };
+        validate_category("workload_id", params.expert_usage_labels.workload_id, 128);
+        validate_category("language", params.expert_usage_labels.language, 64);
+        validate_category("harness_version", params.expert_usage_labels.harness_version, 128);
+        if (!params.expert_usage_labels.repository_id_hash.empty()) {
+            const std::string & value = params.expert_usage_labels.repository_id_hash;
+            if (value.size() != 71 || value.compare(0, 7, "sha256:") != 0 ||
+                    !std::all_of(value.begin() + 7, value.end(), [](unsigned char ch) { return std::isxdigit(ch); })) {
+                throw std::invalid_argument(
+                        "Field 'expert_usage_labels.repository_id_hash': expected sha256:<64 hex digits>");
+            }
+        }
+        auto validate_enum = [](const char * name, const std::string & value, const std::set<std::string> & allowed) {
+            if (!value.empty() && allowed.count(value) == 0) {
+                throw std::invalid_argument(string_format(
+                        "Field 'expert_usage_labels.%s': unsupported categorical value", name));
+            }
+        };
+        validate_enum("task_type", params.expert_usage_labels.task_type, {
+            "code_explanation", "code_generation", "bug_fix", "repository_navigation", "test_generation",
+            "refactoring", "security_audit", "exploit_analysis", "patch_review",
+        });
+        validate_enum("security_phase", params.expert_usage_labels.security_phase, {
+            "reconnaissance", "triage", "root_cause", "exploitability", "patch_design", "verification", "report",
+        });
+        validate_enum("dataset_split", params.expert_usage_labels.dataset_split, {
+            "profile", "train", "validation", "heldout", "test",
+        });
+        if (params.expert_usage_labels.conversation_turn_index < -1) {
+            throw std::invalid_argument(
+                    "Field 'expert_usage_labels.conversation_turn_index': expected a nonnegative integer");
+        }
+        static const std::set<std::string> allowed {
+            "workload_id", "repository_id_hash", "language", "task_type", "security_phase",
+            "dataset_split", "conversation_turn_index", "harness_version",
+        };
+        for (const auto & item : labels.items()) {
+            if (allowed.count(item.key()) == 0) {
+                SRV_WRN("ignoring unknown expert usage label '%s'\n", item.key().c_str());
+            }
+        }
     }
 
     // post-processing

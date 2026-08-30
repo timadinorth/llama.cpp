@@ -123,6 +123,11 @@ class ServerProcess:
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
+    expert_usage: str | None = None
+    expert_usage_output: str | None = None
+    expert_usage_format: str | None = None
+    expert_usage_weights: str | None = None
+    expert_usage_sample_rate: float | None = None
 
     # session variables
     process: subprocess.Popen | None = None
@@ -294,6 +299,16 @@ class ServerProcess:
             server_args.append("--backend_sampling")
         if self.gcp_compat:
             env["AIP_MODE"] = "PREDICTION"
+        if self.expert_usage:
+            server_args.extend(["--expert-usage", self.expert_usage])
+        if self.expert_usage_output:
+            server_args.extend(["--expert-usage-output", self.expert_usage_output])
+        if self.expert_usage_format:
+            server_args.extend(["--expert-usage-format", self.expert_usage_format])
+        if self.expert_usage_weights:
+            server_args.extend(["--expert-usage-weights", self.expert_usage_weights])
+        if self.expert_usage_sample_rate is not None:
+            server_args.extend(["--expert-usage-sample-rate", self.expert_usage_sample_rate])
 
         args = [str(arg) for arg in [server_path, *server_args]]
         print(f"tests: starting server with: {' '.join(args)}")

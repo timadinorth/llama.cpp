@@ -224,6 +224,7 @@ bool llama_batch_allocr::init(
             /*.seq_id_unq   =*/ this->seq_id_unq.data(),
             /*.seq_idx      =*/ this->seq_idx.data(),
             /*.output       =*/ batch.logits,
+            /*.source_idx   =*/ nullptr,
             /*.data         =*/ {},
         };
 
@@ -408,6 +409,9 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
+    if (track_source_indices) {
+        udata->source_idx.resize(n_tokens);
+    }
 
     for (uint32_t s = 0; s < n_seqs; ++s) {
         udata->seq_idx[s] = s;
@@ -430,6 +434,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.seq_id_unq   =*/ udata->seq_id_unq.data(),
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
+        /*.source_idx   =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -454,6 +459,10 @@ uint32_t llama_batch_allocr::get_n_used() const {
 
 std::vector<int32_t> & llama_batch_allocr::get_out_ids() {
     return out_ids;
+}
+
+void llama_batch_allocr::set_track_source_indices(bool value) {
+    track_source_indices = value;
 }
 
 llama_pos llama_batch_allocr::seq_pos_min(llama_seq_id seq_id) const {
@@ -764,6 +773,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_unq.resize(0);
     udata->seq_idx   .resize(LLAMA_MAX_SEQ, -1);
     udata->output    .resize(n_tokens);
+    if (track_source_indices) {
+        udata->source_idx.resize(n_tokens);
+    }
 
     udata->seq_id_data.reserve(n_tokens);
 
@@ -789,6 +801,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         udata->n_seq_id[i] = batch.n_seq_id[idxs[i]];
         udata->output[i]   = batch.logits[idxs[i]];
+        if (track_source_indices) {
+            udata->source_idx[i] = idxs[i];
+        }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
             const llama_seq_id seq_id = batch.seq_id[idxs[i]][s];
@@ -831,6 +846,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.seq_id_unq   =*/ udata->seq_id_unq.data(),
         /*.seq_idx      =*/ udata->seq_idx.data(),
         /*.output       =*/ udata->output.data(),
+        /*.source_idx   =*/ track_source_indices ? udata->source_idx.data() : nullptr,
         /*.data         =*/ std::move(udata),
     };
 

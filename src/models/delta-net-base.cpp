@@ -602,5 +602,21 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
 
+    if (n_written < K) {
+        // The fused op writes only snapshots produced inside this ubatch.
+        // Clamp the remaining rollback banks to the batch-start state instead
+        // of leaving stale data from an earlier batch behind.
+        ggml_tensor * src_in = ggml_reshape_2d(ctx0, s, D, n_seqs);
+
+        for (int64_t bank = n_written; bank < K; ++bank) {
+            ggml_tensor * dst_bank = ggml_view_2d(ctx0, ssm_states_all,
+                    D, n_seqs,
+                    ssm_states_all->nb[1],
+                    ((size_t) bank * mem_size + kv_head) * row_size);
+
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, src_in, dst_bank));
+        }
+    }
+
     return output;
 }

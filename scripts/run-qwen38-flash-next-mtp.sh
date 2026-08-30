@@ -19,6 +19,8 @@ ctx_size=${QWEN38_CTX_SIZE:-131072}
 port=${QWEN38_PORT:-8767}
 n_max=${QWEN38_MTP_N_MAX:-3}
 enable_mtp=${QWEN38_ENABLE_MTP:-1}
+batch_size=${QWEN38_BATCH_SIZE:-1024}
+ubatch_size=${QWEN38_UBATCH_SIZE:-512}
 
 [[ -x "$server_bin" ]] || { echo "missing llama-server: $server_bin" >&2; exit 1; }
 [[ -f "$model" ]] || { echo "missing target model: $model" >&2; exit 1; }
@@ -28,8 +30,8 @@ args=(
     --alias qwen38-flash-next-hotsplit
     --ctx-size "$ctx_size"
     --parallel 1
-    --batch-size 2048
-    --ubatch-size 1024
+    --batch-size "$batch_size"
+    --ubatch-size "$ubatch_size"
     --cache-type-k q8_0
     --cache-type-v q8_0
     --gpu-layers all

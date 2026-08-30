@@ -38,17 +38,19 @@ scripts/remap-qwen38-mtp.py old.gguf rewritten.gguf --block-id 48
 
 ## Run
 
-The launcher defaults to the paths and memory budget used on `gold`: H120 cold-Q3,
-131072 context, Q8 target/draft KV, MTP depth 3 and port 8767.
+The launcher defaults to the validated memory budget used on `gold`: H120 cold-Q3,
+131072 context, batch 1024, ubatch 512, Q8 target/draft KV, MTP depth 3 and port 8767.
+The old ubatch 1024 configuration fails while allocating the draft compute buffer at
+128K; reducing ubatch affects prefill throughput but preserves the decode configuration.
 
 ```bash
 LLAMA_SERVER_BIN=$PWD/build-mtp-qsa/bin/llama-server \
 scripts/run-qwen38-flash-next-mtp.sh
 ```
 
-Override paths or context with `QWEN38_MODEL`, `QWEN38_DRAFT_MODEL`,
-`QWEN38_CTX_SIZE`, `QWEN38_PORT`, and `QWEN38_MTP_N_MAX`. Set
-`QWEN38_ENABLE_MTP=0` for the same-binary baseline.
+Override the profile with `QWEN38_MODEL`, `QWEN38_DRAFT_MODEL`, `QWEN38_CTX_SIZE`,
+`QWEN38_PORT`, `QWEN38_MTP_N_MAX`, `QWEN38_BATCH_SIZE`, and
+`QWEN38_UBATCH_SIZE`. Set `QWEN38_ENABLE_MTP=0` for the same-binary baseline.
 
 QSA top-k reuse is on by default. `QWEN38_DISABLE_TOPK_REUSE=1` is its A/B switch.
 

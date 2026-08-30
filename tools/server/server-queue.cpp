@@ -553,6 +553,7 @@ server_task_result_ptr server_response_reader::next(const std::function<bool()> 
         if (result == nullptr) {
             // timeout, check stop condition
             if (should_stop()) {
+                cancel_terminal_status = "client_disconnected";
                 return nullptr;
             }
         } else {
@@ -599,7 +600,10 @@ server_response_reader::batch_response server_response_reader::wait_for_all(cons
     return batch_res;
 }
 
-void server_response_reader::stop() {
+void server_response_reader::stop(const std::string & terminal_status) {
+    if (terminal_status != "cancelled") {
+        cancel_terminal_status = terminal_status;
+    }
     queue_results.remove_waiting_task_ids(id_tasks);
     if (has_next() && !cancelled) {
         // if tasks is not finished yet, cancel them
@@ -610,6 +614,7 @@ void server_response_reader::stop() {
             SRV_WRN("cancel task, id_task = %d\n", id_task);
             server_task task(SERVER_TASK_TYPE_CANCEL);
             task.id_target = id_task;
+            task.cancel_terminal_status = cancel_terminal_status;
             queue_results.remove_waiting_task_id(id_task);
             cancel_tasks.push_back(std::move(task));
         }

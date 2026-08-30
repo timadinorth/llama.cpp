@@ -888,6 +888,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (params.moe_profile.mode != COMMON_MOE_PROFILE_MODE_OFF && params.moe_profile.output.empty()) {
+        throw std::invalid_argument("error: --expert-usage-output is required when expert usage profiling is enabled\n");
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -3597,6 +3601,134 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.n_cache_reuse = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CACHE_REUSE"));
+    add_opt(common_arg(
+        {"--expert-usage"}, "MODE",
+        "collect MoE expert routing statistics: off, summary, or trace (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.moe_profile.mode = COMMON_MOE_PROFILE_MODE_OFF;
+            } else if (value == "summary") {
+                params.moe_profile.mode = COMMON_MOE_PROFILE_MODE_SUMMARY;
+            } else if (value == "trace") {
+                params.moe_profile.mode = COMMON_MOE_PROFILE_MODE_TRACE;
+            } else {
+                throw std::invalid_argument("expected one of: off, summary, trace");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE"));
+    add_opt(common_arg(
+        {"--expert-usage-output"}, "PATH",
+        "directory for MoE expert routing sidecar files",
+        [](common_params & params, const std::string & value) {
+            params.moe_profile.output = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_OUTPUT"));
+    add_opt(common_arg(
+        {"--expert-usage-format"}, "FORMAT",
+        "trace encoding: jsonl or cbor (default: cbor)",
+        [](common_params & params, const std::string & value) {
+            if (value == "jsonl") {
+                params.moe_profile.format = COMMON_MOE_PROFILE_FORMAT_JSONL;
+            } else if (value == "cbor") {
+                params.moe_profile.format = COMMON_MOE_PROFILE_FORMAT_CBOR;
+            } else {
+                throw std::invalid_argument("expected one of: jsonl, cbor");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_FORMAT"));
+    add_opt(common_arg(
+        {"--expert-usage-weights"}, "on|off",
+        "store effective dispatch weights (default: on)",
+        [](common_params & params, const std::string & value) {
+            if (value == "on") {
+                params.moe_profile.weights = true;
+            } else if (value == "off") {
+                params.moe_profile.weights = false;
+            } else {
+                throw std::invalid_argument("expected one of: on, off");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_WEIGHTS"));
+    add_opt(common_arg(
+        {"--expert-usage-sample-rate"}, "FLOAT",
+        "request-level trace sampling probability (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.moe_profile.sample_rate = std::stod(value);
+            if (!std::isfinite(params.moe_profile.sample_rate) ||
+                    params.moe_profile.sample_rate < 0.0 || params.moe_profile.sample_rate > 1.0) {
+                throw std::invalid_argument("expected a finite value in [0, 1]");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_SAMPLE_RATE"));
+    add_opt(common_arg(
+        {"--expert-usage-sample-seed"}, "N",
+        "seed for deterministic request-level profiling sampling (default: 0)",
+        [](common_params & params, const std::string & value) {
+            params.moe_profile.sample_seed = std::stoull(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_SAMPLE_SEED"));
+    add_opt(common_arg(
+        {"--expert-usage-backpressure"}, "POLICY",
+        "writer queue policy: block or drop (default: block)",
+        [](common_params & params, const std::string & value) {
+            if (value == "block") {
+                params.moe_profile.backpressure = COMMON_MOE_PROFILE_BACKPRESSURE_BLOCK;
+            } else if (value == "drop") {
+                params.moe_profile.backpressure = COMMON_MOE_PROFILE_BACKPRESSURE_DROP;
+            } else {
+                throw std::invalid_argument("expected one of: block, drop");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_BACKPRESSURE"));
+    add_opt(common_arg(
+        {"--expert-usage-queue-mib"}, "N",
+        "maximum writer queue memory in MiB (default: 64)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("expected a positive value");
+            }
+            params.moe_profile.queue_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_QUEUE_MIB"));
+    add_opt(common_arg(
+        {"--expert-usage-staging-buffers"}, "N",
+        "number of route readback staging buffers (default: 3)",
+        [](common_params & params, int value) {
+            if (value < 2) {
+                throw std::invalid_argument("expected at least 2 staging buffers");
+            }
+            params.moe_profile.staging_buffers = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_STAGING_BUFFERS"));
+    add_opt(common_arg(
+        {"--expert-usage-flush-requests"}, "N",
+        "flush summary after this many completed requests (default: 1)",
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("expected a positive value");
+            }
+            params.moe_profile.flush_requests = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_FLUSH_REQUESTS"));
+    add_opt(common_arg(
+        {"--expert-usage-model-fingerprint"}, "ROLE=SHA256",
+        "exact model fingerprint supplied by the harness; repeat for target, draft, or mtp",
+        [](common_params & params, const std::string & value) {
+            const size_t sep = value.find('=');
+            if (sep == std::string::npos || sep == 0 || sep + 1 == value.size()) {
+                throw std::invalid_argument("expected ROLE=SHA256");
+            }
+            const std::string role = value.substr(0, sep);
+            if (role != "target" && role != "draft" && role != "mtp") {
+                throw std::invalid_argument("role must be target, draft, or mtp");
+            }
+            const std::string fingerprint = value.substr(sep + 1);
+            if (!std::regex_match(fingerprint, std::regex("^sha256:[0-9a-fA-F]{64}$"))) {
+                throw std::invalid_argument("fingerprint must be sha256:<64 hex digits>");
+            }
+            params.moe_profile.model_fingerprints[role] = fingerprint;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_EXPERT_USAGE_MODEL_FINGERPRINT"));
     add_opt(common_arg(
         {"--metrics"},
         string_format("enable prometheus compatible metrics endpoint (default: %s)", params.endpoint_metrics ? "enabled" : "disabled"),

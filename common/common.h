@@ -396,7 +396,10 @@ struct common_params_speculative {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // A verification batch contains the sampled token followed by up to
+        // n_max drafts. The deepest rejection therefore rolls the target back
+        // across n_max + 1 positions, not merely the drafted suffix length.
+        return needs_rs_seq ? draft.n_max + 1 : 0u;
     }
 };
 
@@ -444,6 +447,39 @@ struct lr_opt {
 };
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
+
+enum common_moe_profile_mode {
+    COMMON_MOE_PROFILE_MODE_OFF,
+    COMMON_MOE_PROFILE_MODE_SUMMARY,
+    COMMON_MOE_PROFILE_MODE_TRACE,
+};
+
+enum common_moe_profile_format {
+    COMMON_MOE_PROFILE_FORMAT_JSONL,
+    COMMON_MOE_PROFILE_FORMAT_CBOR,
+};
+
+enum common_moe_profile_backpressure {
+    COMMON_MOE_PROFILE_BACKPRESSURE_BLOCK,
+    COMMON_MOE_PROFILE_BACKPRESSURE_DROP,
+};
+
+struct common_params_moe_profile {
+    common_moe_profile_mode         mode          = COMMON_MOE_PROFILE_MODE_OFF;
+    common_moe_profile_format       format        = COMMON_MOE_PROFILE_FORMAT_CBOR;
+    common_moe_profile_backpressure backpressure = COMMON_MOE_PROFILE_BACKPRESSURE_BLOCK;
+
+    std::string output;
+    bool        weights         = true;
+    double      sample_rate     = 1.0;
+    uint64_t    sample_seed     = 0;
+    int32_t     queue_mib       = 64;
+    int32_t     staging_buffers = 3;
+    int32_t     flush_requests  = 1;
+
+    // Exact hashes supplied by the harness, keyed by target, draft, or mtp.
+    std::map<std::string, std::string> model_fingerprints;
+};
 
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
@@ -501,6 +537,7 @@ struct common_params {
     struct common_params_sampling    sampling;
     struct common_params_speculative speculative;
     struct common_params_diffusion   diffusion;
+    struct common_params_moe_profile moe_profile;
 
     struct common_params_model model;
 

@@ -159,6 +159,10 @@ class common_json {
     // throws common_json_error if the text is not valid JSON
     static common_json parse(const std::string & text);
 
+    // Binary encoding helpers used by compact sidecar formats.
+    static common_json from_cbor(const std::vector<uint8_t> & bytes);
+    static std::vector<uint8_t> to_cbor(const common_json & value);
+
     // gives a discarded value instead of throwing, check it with is_discarded()
     static common_json parse_no_throw(const std::string & text);
 
@@ -168,6 +172,7 @@ class common_json {
     static common_json array(std::initializer_list<common_json_value> vals);
     static common_json object();
     static common_json object(std::initializer_list<common_json_item> items);
+    static common_json binary(const std::vector<uint8_t> & bytes);
 
     // holds a single value, e.g. make("abc").dump() gives "\"abc\""
     static common_json make(const common_json_value & val);
@@ -177,9 +182,12 @@ class common_json {
     bool is_array()   const;
     bool is_string()  const;
     bool is_boolean() const;
+    bool is_binary()  const;
     bool is_number()  const;
     bool is_number_integer() const;
     bool is_number_float()   const;
+
+    std::vector<uint8_t> get_binary() const;
 
     bool   empty() const;
     size_t size()  const;

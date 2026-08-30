@@ -293,6 +293,7 @@ static void test_split(testing & t) {
         }
 
         llama_batch_allocr ba(1);
+        ba.set_track_source_indices(true);
         t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
 
         llama_ubatch ub = ba.split_simple(2);
@@ -301,7 +302,9 @@ static void test_split(testing & t) {
         t.assert_equal(1u, ub.n_seqs_unq);
         t.assert_equal(0, ub.seq_id_unq[0]);
         t.assert_equal(0, ub.seq_idx[0]);
+        t.assert_true(ub.source_idx != nullptr);
         for (int i = 0; i < 2; ++i) {
+            t.assert_equal(i, ub.source_idx[i]);
             t.assert_equal(i, ub.pos[i]);
             t.assert_equal(1, ub.n_seq_id[i]);
             t.assert_equal(0, ub.seq_id[i][0]);
@@ -313,6 +316,8 @@ static void test_split(testing & t) {
         t.assert_equal(2u, ub.n_tokens);
         t.assert_equal(2, ub.pos[0]);
         t.assert_equal(3, ub.pos[1]);
+        t.assert_equal(2, ub.source_idx[0]);
+        t.assert_equal(3, ub.source_idx[1]);
 
         ub = ba.split_simple(2);
         t.assert_equal(1u, ub.n_tokens);
@@ -336,6 +341,7 @@ static void test_split(testing & t) {
         }
 
         llama_batch_allocr ba(1);
+        ba.set_track_source_indices(true);
         t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
 
         while (ba.split_simple(1).n_tokens > 0) {
@@ -359,6 +365,7 @@ static void test_split(testing & t) {
         }
 
         llama_batch_allocr ba(1);
+        ba.set_track_source_indices(true);
         t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
 
         llama_ubatch ub = ba.split_equal(8, false, 0);
@@ -376,6 +383,10 @@ static void test_split(testing & t) {
         t.assert_equal(1, ub.pos[1]);
         t.assert_equal(0, ub.pos[2]);
         t.assert_equal(1, ub.pos[3]);
+        const int32_t expected_source[] = {0, 1, 4, 5};
+        for (int i = 0; i < 4; ++i) {
+            t.assert_equal(expected_source[i], ub.source_idx[i]);
+        }
 
         ub = ba.split_equal(8, false, 0);
         t.assert_equal("only seq 0 remains", 2u, ub.n_tokens);
@@ -395,6 +406,7 @@ static void test_split(testing & t) {
         bb.add(1, {0, 1}, true);
 
         llama_batch_allocr ba(1);
+        ba.set_track_source_indices(true);
         t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
 
         llama_ubatch ub = ba.split_equal(4, true, 0);
@@ -407,6 +419,8 @@ static void test_split(testing & t) {
         t.assert_equal(2, ub.n_seq_id[0]);
         t.assert_equal(0, ub.seq_idx[0]);
         t.assert_equal(1, ub.seq_idx[1]);
+        t.assert_equal(0, ub.source_idx[0]);
+        t.assert_equal(1, ub.source_idx[1]);
     });
 
     t.test("split_seq_per_sequence", [&](testing & t) {
@@ -417,6 +431,7 @@ static void test_split(testing & t) {
         }
 
         llama_batch_allocr ba(1);
+        ba.set_track_source_indices(true);
         t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 4, false));
 
         for (llama_seq_id s = 0; s < 3; ++s) {
@@ -425,6 +440,8 @@ static void test_split(testing & t) {
             t.assert_equal(1u, ub.n_seqs);
             t.assert_equal(s, ub.seq_id[0][0]);
             t.assert_equal(s, ub.seq_id_unq[0]);
+            t.assert_equal(2 * s, ub.source_idx[0]);
+            t.assert_equal(2 * s + 1, ub.source_idx[1]);
         }
 
         t.assert_equal(0u, ba.split_seq(8).n_tokens);

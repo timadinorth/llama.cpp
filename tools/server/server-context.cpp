@@ -434,6 +434,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool spec_disabled_by_acceptance = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
@@ -549,6 +550,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_disabled_by_acceptance = false;
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -1138,11 +1140,6 @@ private:
         if (params_base.moe_profile.mode == COMMON_MOE_PROFILE_MODE_OFF) {
             return true;
         }
-        if (ctx_dft != nullptr) {
-            SRV_ERR("moe_profile_unattributed_execution_unsupported: %s profiling is not supported in v1\n",
-                    spec_mtp ? "MTP" : "speculative draft");
-            return false;
-        }
 
         if (!is_resume) {
             const std::string run_id = random_string();
@@ -1165,7 +1162,6 @@ private:
                 const std::string draft_fingerprint = fingerprint(role, spec_mtp ? target_fingerprint : "");
                 models.push_back(server_moe_model_descriptor(
                         draft_model, 1, role, draft_fingerprint, template_hash));
-                cross_run_safe &= !draft_fingerprint.empty();
             }
 
             json devices = json::array();
@@ -1187,6 +1183,8 @@ private:
                 {"backend", devices.empty() ? "unknown" : "ggml"},
                 {"collector_mode", mode},
                 {"collector_implementation", "device-packed-sync-fallback"},
+                {"profiled_model_context_ids", json::array({0})},
+                {"speculative_draft_profiled", false},
                 {"weights_enabled", params_base.moe_profile.weights},
                 {"cache_replay_eligible", params_base.moe_profile.sample_rate == 1.0},
                 {"cross_run_comparison_safe", cross_run_safe},
@@ -1206,14 +1204,14 @@ private:
                     params_base.moe_profile, std::move(run_begin));
             SRV_INF("MoE routing profile: schema=%d mode=%s format=%s text=false token_ids=false\n",
                     server_moe_profile::SCHEMA_VERSION, mode, format);
+            if (ctx_dft != nullptr) {
+                SRV_INF("MoE routing profile: target-only attribution enabled; %s execution is excluded\n",
+                        spec_mtp ? "MTP draft" : "speculative draft");
+            }
         }
 
         if (moe_profiler == nullptr || !moe_profiler->configure_context(ctx_tgt, 0)) {
             SRV_ERR("%s", "failed to configure target MoE routing profiler\n");
-            return false;
-        }
-        if (ctx_dft != nullptr && !moe_profiler->configure_context(ctx_dft, 1)) {
-            SRV_ERR("%s", "failed to configure draft/MTP MoE routing profiler\n");
             return false;
         }
         return true;
@@ -3337,7 +3335,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.spec_disabled_by_acceptance ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4339,7 +4337,9 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (!common_speculative_accept(spec.get(), slot.id, accepted.size() - 1)) {
+                    throw std::runtime_error("failed to commit accepted speculative prefix");
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -4357,6 +4357,20 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+
+            const auto & draft_params = params_base.speculative.draft;
+            if (!slot.spec_disabled_by_acceptance && draft_params.acceptance_threshold > 0.0f &&
+                    slot.stats.n_draft_verif_steps >= (uint64_t) draft_params.acceptance_window &&
+                    slot.stats.n_draft_tokens > 0) {
+                const float acceptance = (float) slot.stats.n_draft_accepted / slot.stats.n_draft_tokens;
+                if (acceptance < draft_params.acceptance_threshold) {
+                    slot.spec_disabled_by_acceptance = true;
+                    SLT_INF(slot,
+                            "adaptive MTP disabled: acceptance %.5f below %.5f after %" PRIu64 " verification steps\n",
+                            (double) acceptance, (double) draft_params.acceptance_threshold,
+                            slot.stats.n_draft_verif_steps);
+                }
+            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {

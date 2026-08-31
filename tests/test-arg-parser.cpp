@@ -285,6 +285,26 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-threshold", "0.8", "--spec-draft-acceptance-window", "16"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+        assert(std::abs(adaptive_params.speculative.draft.acceptance_threshold - 0.8f) < 1e-6f);
+        assert(adaptive_params.speculative.draft.acceptance_window == 16);
+    }
+
+    for (const char * invalid : {"-0.1", "1.1", "nan"}) {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-threshold", invalid};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-window", "0"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));

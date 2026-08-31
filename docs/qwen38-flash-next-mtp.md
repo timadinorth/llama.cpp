@@ -12,6 +12,27 @@ The recommended depth is three drafted tokens. It measured about +28% throughput
 saved code-context request and about -6% on a prose/reasoning request; acceptance, not a
 single global depth, decides whether MTP pays.
 
+The server integration defers draft-context catch-up until target acceptance is known and
+rebuilds only the committed prefix. The Qwen launcher also enables a request-local no-harm
+controller: after 32 verification steps it disables further drafting when pooled target
+acceptance is below 0.80. The draft context continues to follow ordinary target batches,
+so disabling MTP does not invalidate subsequent decode state.
+
+On an isolated port at 16K context with the H120 cold-Q3 target and fixed 200-token
+requests, the accepted-prefix path measured 41.08 tok/s on the saved code prompt versus
+40.10 tok/s for eager full catch-up and 35.57 tok/s without MTP. It evaluated 594 of the
+690 MTP catch-up rows the eager path would have evaluated. On the saved prose prompt,
+fixed MTP measured 26.12 tok/s versus a 31.81 tok/s no-MTP median; the request-local
+fallback recovered a 31.49 tok/s median while preserving MTP on the code prompt. These
+are workload-specific measurements, not a universal acceptance threshold guarantee.
+
+MoE profiling with a speculative sidecar is target-only: the profiler is configured on
+`ctx_tgt`, records `target_decode` and `target_verify` separately, and deliberately does
+not attach to the draft context. A two-request code/prose diagnostic found only 54.31%
+H120 coverage in `target_verify` versus an in-sample oracle H120 of 82.44%; refit on a
+representative MTP workload is therefore still required before replacing the deployed
+hot set.
+
 ## Build
 
 ```bash
@@ -51,6 +72,8 @@ scripts/run-qwen38-flash-next-mtp.sh
 Override the profile with `QWEN38_MODEL`, `QWEN38_DRAFT_MODEL`, `QWEN38_CTX_SIZE`,
 `QWEN38_PORT`, `QWEN38_MTP_N_MAX`, `QWEN38_BATCH_SIZE`, and
 `QWEN38_UBATCH_SIZE`. Set `QWEN38_ENABLE_MTP=0` for the same-binary baseline.
+`QWEN38_MTP_ACCEPTANCE_THRESHOLD` and `QWEN38_MTP_ACCEPTANCE_WINDOW` control the
+request-local fallback; set the threshold to zero to disable it.
 
 QSA top-k reuse is on by default. `QWEN38_DISABLE_TOPK_REUSE=1` is its A/B switch.
 

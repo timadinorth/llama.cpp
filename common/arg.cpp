@@ -4333,6 +4333,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-acceptance-threshold"}, "P",
+        string_format("disable drafting for the remainder of a request when pooled acceptance after the configured window is below P (default: %.2f, 0 = disabled)",
+                (double) params.speculative.draft.acceptance_threshold),
+        [](common_params & params, const std::string & value) {
+            const float threshold = std::stof(value);
+            if (!std::isfinite(threshold) || threshold < 0.0f || threshold > 1.0f) {
+                throw std::invalid_argument("acceptance threshold must be finite and in [0, 1]");
+            }
+            params.speculative.draft.acceptance_threshold = threshold;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ACCEPTANCE_THRESHOLD"));
+    add_opt(common_arg(
+        {"--spec-draft-acceptance-window"}, "N",
+        string_format("number of verification steps before applying the acceptance threshold (default: %d)",
+                params.speculative.draft.acceptance_window),
+        [](common_params & params, int value) {
+            if (value <= 0) {
+                throw std::invalid_argument("acceptance window must be greater than zero");
+            }
+            params.speculative.draft.acceptance_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ACCEPTANCE_WINDOW"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",

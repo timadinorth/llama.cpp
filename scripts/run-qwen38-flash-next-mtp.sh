@@ -18,6 +18,8 @@ draft=${QWEN38_DRAFT_MODEL:-/mnt/nvme4tb/models/qwen38-flashnext-mtp-own/mtp-Q4_
 ctx_size=${QWEN38_CTX_SIZE:-131072}
 port=${QWEN38_PORT:-8767}
 n_max=${QWEN38_MTP_N_MAX:-3}
+acceptance_threshold=${QWEN38_MTP_ACCEPTANCE_THRESHOLD:-0.80}
+acceptance_window=${QWEN38_MTP_ACCEPTANCE_WINDOW:-32}
 enable_mtp=${QWEN38_ENABLE_MTP:-1}
 batch_size=${QWEN38_BATCH_SIZE:-1024}
 ubatch_size=${QWEN38_UBATCH_SIZE:-512}
@@ -65,6 +67,8 @@ if [[ "$enable_mtp" == 1 ]]; then
         --spec-draft-model "$draft"
         --spec-type draft-mtp
         --spec-draft-n-max "$n_max"
+        --spec-draft-acceptance-threshold "$acceptance_threshold"
+        --spec-draft-acceptance-window "$acceptance_window"
         --spec-draft-type-k q8_0
         --spec-draft-type-v q8_0
     )

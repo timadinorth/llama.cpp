@@ -329,6 +329,12 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // Disable drafting for the remainder of a request when pooled target
+    // acceptance after acceptance_window verification steps falls below this
+    // threshold. Zero disables the controller.
+    float acceptance_threshold = 0.0f;
+    int32_t acceptance_window = 32;
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     common_params_model mparams;

@@ -6,26 +6,34 @@
 #include "server-queue.h"
 #include "server-schema.h"
 #include "server-stream.h"
+#include "server-moe-profile.h"
 
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "src/llama-ext.h"
+#include "src/llama-model.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "hash/hash.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <filesystem>
 #include <random>
 #include <utility>
 #include <fstream>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -37,6 +45,176 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static std::string server_utc_timestamp() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc = {};
+#if defined(_WIN32)
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    std::ostringstream output;
+    output << std::put_time(&utc, "%Y-%m-%dT%H:%M:%SZ");
+    return output.str();
+}
+
+static json server_moe_model_descriptor(
+        const llama_model * model,
+        uint64_t model_context_id,
+        const std::string & role,
+        const std::string & fingerprint,
+        const std::string & chat_template_hash) {
+    json moe_layer_ids = json::array();
+    json n_expert_by_layer = json::array();
+    json n_expert_used_by_layer = json::array();
+    json gating_by_layer = json::array();
+    json bundle_metadata = json::array();
+    json shared_bytes = json::array();
+    json dispatch_stages_by_layer = json::array();
+    uint64_t routed_expert_gpu_payload_bytes = 0;
+
+    const int32_t n_expert = model->hparams.n_expert;
+    auto add_tensor = [&](json & tensors, ggml_tensor * tensor, uint64_t & bundle_bytes) {
+        if (tensor == nullptr) {
+            return;
+        }
+        const uint64_t total_bytes = ggml_nbytes(tensor);
+        if (n_expert <= 0 || total_bytes % n_expert != 0) {
+            throw std::runtime_error("routed expert tensor payload cannot be divided by expert count");
+        }
+        const uint64_t per_expert_bytes = total_bytes / n_expert;
+        json shape = json::array();
+        for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+            if (tensor->ne[dim] > 1 || dim == 0) {
+                shape.push_back(tensor->ne[dim]);
+            }
+        }
+        tensors.push_back({
+            {"tensor_name", std::string(tensor->name)},
+            {"ggml_type", ggml_type_name(tensor->type)},
+            {"ggml_nbytes", total_bytes},
+            {"per_expert_payload_bytes", per_expert_bytes},
+            {"shape", std::move(shape)},
+        });
+        bundle_bytes += per_expert_bytes;
+        if (tensor->buffer != nullptr &&
+                !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(tensor->buffer))) {
+            routed_expert_gpu_payload_bytes += total_bytes;
+        }
+    };
+
+    for (size_t layer_id = 0; layer_id < model->layers.size(); ++layer_id) {
+        const llama_layer & layer = model->layers[layer_id];
+        if (layer.ffn_gate_chexps != nullptr || layer.ffn_down_chexps != nullptr || layer.ffn_up_chexps != nullptr) {
+            throw std::runtime_error(
+                    "MoE profiling schema v1 does not support multiple routed expert namespaces in one layer");
+        }
+        if (layer.ffn_gate_exps == nullptr && layer.ffn_down_exps == nullptr &&
+                layer.ffn_up_exps == nullptr && layer.ffn_gate_up_exps == nullptr) {
+            continue;
+        }
+        json tensors = json::array();
+        uint64_t bundle_bytes = 0;
+        add_tensor(tensors, layer.ffn_gate_exps, bundle_bytes);
+        add_tensor(tensors, layer.ffn_down_exps, bundle_bytes);
+        add_tensor(tensors, layer.ffn_up_exps, bundle_bytes);
+        add_tensor(tensors, layer.ffn_gate_up_exps, bundle_bytes);
+        add_tensor(tensors, layer.ffn_gate_exps_b, bundle_bytes);
+        add_tensor(tensors, layer.ffn_down_exps_b, bundle_bytes);
+        add_tensor(tensors, layer.ffn_up_exps_b, bundle_bytes);
+        add_tensor(tensors, layer.ffn_gate_up_exps_b, bundle_bytes);
+        add_tensor(tensors, layer.ffn_gate_exps_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_down_exps_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_up_exps_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_gate_exps_in_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_down_exps_in_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_up_exps_in_s, bundle_bytes);
+        add_tensor(tensors, layer.ffn_norm_exps, bundle_bytes);
+
+        uint64_t shared = 0;
+        for (ggml_tensor * tensor : {
+                layer.ffn_gate_shexp, layer.ffn_down_shexp, layer.ffn_up_shexp,
+                layer.ffn_gate_inp_shexp,
+                layer.ffn_gate_shexp_s, layer.ffn_down_shexp_s, layer.ffn_up_shexp_s,
+                layer.ffn_gate_shexp_in_s, layer.ffn_down_shexp_in_s, layer.ffn_up_shexp_in_s}) {
+            if (tensor != nullptr) {
+                shared += ggml_nbytes(tensor);
+            }
+        }
+
+        moe_layer_ids.push_back(layer_id);
+        n_expert_by_layer.push_back(n_expert);
+        n_expert_used_by_layer.push_back(model->hparams.n_expert_used);
+        const char * gating = "unknown";
+        switch ((llama_expert_gating_func_type) model->hparams.expert_gating_func) {
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:        gating = "softmax"; break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:        gating = "sigmoid"; break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT: gating = "selected_softmax"; break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS:  gating = "sqrt_softplus"; break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_NONE:           gating = "none"; break;
+        }
+        gating_by_layer.push_back(gating);
+        json stages = json::array({"router_projection", gating, "top_k_selection", "selected_score_gather"});
+        if (layer.ffn_exp_probs_b != nullptr) {
+            stages.push_back("selection_correction_bias");
+        }
+        if (model->hparams.n_expert_groups > 1) {
+            stages.push_back("group_top_k_mask");
+        }
+        if (model->hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            stages.push_back("post_selection_softmax");
+        }
+        if (model->hparams.expert_weights_norm) {
+            stages.push_back("top_k_renormalization");
+        }
+        if (model->hparams.expert_weights_scale != 0.0f && model->hparams.expert_weights_scale != 1.0f) {
+            stages.push_back("route_scale");
+        }
+        dispatch_stages_by_layer.push_back({{"layer_id", layer_id}, {"stages", std::move(stages)}});
+        shared_bytes.push_back({{"layer_id", layer_id}, {"bytes", shared}});
+        bundle_metadata.push_back({
+            {"layer_id", layer_id},
+            {"bundle_payload_bytes", bundle_bytes},
+            {"tensors", std::move(tensors)},
+        });
+    }
+
+    uint64_t model_gpu_allocation_bytes = 0;
+    for (const auto & item : model->memory_breakdown()) {
+        if (!ggml_backend_buft_is_host(item.first)) {
+            model_gpu_allocation_bytes += item.second;
+        }
+    }
+    const uint64_t non_expert_gpu_bytes =
+            model_gpu_allocation_bytes >= routed_expert_gpu_payload_bytes ?
+            model_gpu_allocation_bytes - routed_expert_gpu_payload_bytes : 0;
+
+    return {
+        {"model_context_id", model_context_id},
+        {"model_role", role},
+        {"model_id", model->name},
+        {"model_revision_or_source", fingerprint},
+        {"gguf_shard_names", json::array()},
+        {"gguf_shard_sizes", json::array()},
+        {"gguf_shard_sha256", json::array()},
+        {"architecture", model->arch_name()},
+        {"tokenizer_fingerprint", fingerprint},
+        {"tokenizer_fingerprint_semantics", "covered_by_exact_model_fingerprint"},
+        {"chat_template_hash", chat_template_hash},
+        {"n_layer", model->hparams.n_layer()},
+        {"moe_layer_ids", std::move(moe_layer_ids)},
+        {"n_expert_by_layer", std::move(n_expert_by_layer)},
+        {"n_expert_used_by_layer", std::move(n_expert_used_by_layer)},
+        {"gating_function_by_layer", std::move(gating_by_layer)},
+        {"dispatch_weight_semantics", "post_selection_effective_weight"},
+        {"dispatch_weight_stages_by_layer", std::move(dispatch_stages_by_layer)},
+        {"expert_bundle_metadata", std::move(bundle_metadata)},
+        {"shared_expert_bytes_by_layer", std::move(shared_bytes)},
+        {"non_expert_gpu_bytes", non_expert_gpu_bytes},
+        {"non_expert_gpu_bytes_available", true},
+    };
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (params.embedding ||
@@ -256,6 +434,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool spec_disabled_by_acceptance = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
@@ -358,6 +537,7 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+    std::string moe_terminal_status = "completed";
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -370,6 +550,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_disabled_by_acceptance = false;
 
         last_nl_pos    = 0;
         generated_text = "";
@@ -394,6 +575,7 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        moe_terminal_status = "completed";
 
         n_predict_max = -1;
 
@@ -541,9 +723,12 @@ struct server_slot {
         prompt.tokens.insert(spec_draft);
     }
 
-    void release() {
+    void release(const std::string & terminal_status) {
         if (is_processing()) {
             GGML_ASSERT(task);
+
+            moe_terminal_status = terminal_status == "completed" && task->params.t_max_predict_ms > 0 &&
+                    stats.t_gen_ms() > task->params.t_max_predict_ms ? "timeout" : terminal_status;
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
@@ -857,10 +1042,18 @@ public:
     }
 
     ~server_context_impl() {
+        for (server_slot & slot : slots) {
+            if (slot.is_processing()) {
+                slot.release("process_shutdown");
+            }
+        }
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
             destroy();
+        }
+        if (moe_profiler != nullptr) {
+            moe_profiler->close("completed");
         }
     }
 
@@ -916,6 +1109,14 @@ private:
 
     server_metrics metrics;
 
+    struct moe_request_counts {
+        uint64_t target_decode = 0;
+        uint64_t target_verify = 0;
+    };
+
+    std::unique_ptr<server_moe_profile::runtime> moe_profiler;
+    std::map<uint64_t, moe_request_counts> moe_request_execution;
+
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
     int64_t  t_decode_start  = 0; // start of the last submitted decode
@@ -935,7 +1136,132 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    bool configure_moe_profiler(bool is_resume, bool spec_mtp) {
+        if (params_base.moe_profile.mode == COMMON_MOE_PROFILE_MODE_OFF) {
+            return true;
+        }
+
+        if (!is_resume) {
+            const std::string run_id = random_string();
+            const char * chat_template = llama_model_chat_template(model_tgt, nullptr);
+            const std::string template_hash = chat_template != nullptr ?
+                    "sha256:" + hash_sha256_hex(chat_template, std::strlen(chat_template)) : "";
+            json models = json::array();
+            auto fingerprint = [&](const std::string & role, const std::string & fallback = "") {
+                const auto found = params_base.moe_profile.model_fingerprints.find(role);
+                return found != params_base.moe_profile.model_fingerprints.end() ? found->second : fallback;
+            };
+            const std::string target_fingerprint = fingerprint("target");
+            models.push_back(server_moe_model_descriptor(
+                    model_tgt, 0, "target", target_fingerprint, template_hash));
+
+            bool cross_run_safe = !target_fingerprint.empty();
+            if (ctx_dft != nullptr) {
+                const llama_model * draft_model = llama_get_model(ctx_dft);
+                const std::string role = spec_mtp ? "mtp" : "draft";
+                const std::string draft_fingerprint = fingerprint(role, spec_mtp ? target_fingerprint : "");
+                models.push_back(server_moe_model_descriptor(
+                        draft_model, 1, role, draft_fingerprint, template_hash));
+            }
+
+            json devices = json::array();
+            for (const llama_device & device : model_tgt->devices) {
+                devices.push_back({
+                    {"name", ggml_backend_dev_name(device.dev)},
+                    {"description", ggml_backend_dev_description(device.dev)},
+                });
+            }
+            const std::string build_source = std::string(llama_commit()) + "|" + llama_compiler() + "|" + llama_build_target();
+            const char * mode = params_base.moe_profile.mode == COMMON_MOE_PROFILE_MODE_TRACE ? "trace" : "summary";
+            const char * format = params_base.moe_profile.format == COMMON_MOE_PROFILE_FORMAT_CBOR ? "cbor" : "jsonl";
+            json run_begin {
+                {"schema_name", server_moe_profile::SCHEMA_NAME},
+                {"run_id", run_id},
+                {"started_at_utc", server_utc_timestamp()},
+                {"llama_cpp_commit", llama_commit()},
+                {"build_fingerprint", "sha256:" + hash_sha256_hex(build_source.data(), build_source.size())},
+                {"backend", devices.empty() ? "unknown" : "ggml"},
+                {"collector_mode", mode},
+                {"collector_implementation", "device-packed-sync-fallback"},
+                {"profiled_model_context_ids", json::array({0})},
+                {"speculative_draft_profiled", false},
+                {"weights_enabled", params_base.moe_profile.weights},
+                {"cache_replay_eligible", params_base.moe_profile.sample_rate == 1.0},
+                {"cross_run_comparison_safe", cross_run_safe},
+                {"models", std::move(models)},
+                {"hardware", {{"devices", std::move(devices)}}},
+                {"sampling", {{"kind", "request"}, {"probability", params_base.moe_profile.sample_rate}}},
+                {"privacy", {{"token_ids_stored", false}, {"text_stored", false}}},
+                {"server_config", {
+                    {"n_batch", params_base.n_batch},
+                    {"n_ubatch", params_base.n_ubatch},
+                    {"n_parallel", params_base.n_parallel},
+                    {"prefix_cache_enabled", params_base.cache_prompt},
+                    {"speculative_enabled", ctx_dft != nullptr},
+                }},
+            };
+            moe_profiler = std::make_unique<server_moe_profile::runtime>(
+                    params_base.moe_profile, std::move(run_begin));
+            SRV_INF("MoE routing profile: schema=%d mode=%s format=%s text=false token_ids=false\n",
+                    server_moe_profile::SCHEMA_VERSION, mode, format);
+            if (ctx_dft != nullptr) {
+                SRV_INF("MoE routing profile: target-only attribution enabled; %s execution is excluded\n",
+                        spec_mtp ? "MTP draft" : "speculative draft");
+            }
+        }
+
+        if (moe_profiler == nullptr || !moe_profiler->configure_context(ctx_tgt, 0)) {
+            SRV_ERR("%s", "failed to configure target MoE routing profiler\n");
+            return false;
+        }
+        return true;
+    }
+
+    void finish_moe_request(const server_slot & slot) {
+        if (moe_profiler == nullptr || slot.task->request_instance_id == 0) {
+            return;
+        }
+        server_moe_profile::request_end_record end;
+        end.request_instance_id = slot.task->request_instance_id;
+        end.status = slot.moe_terminal_status;
+        end.prompt_tokens_total = slot.task->n_tokens();
+        end.prompt_tokens_cached = slot.stats.n_prompt_cached;
+        end.prompt_tokens_evaluated = slot.stats.n_prompt_processed;
+        const auto found = moe_request_execution.find(end.request_instance_id);
+        if (found != moe_request_execution.end()) {
+            end.target_decode_tokens_executed = found->second.target_decode;
+            end.target_verify_tokens_executed = found->second.target_verify;
+        }
+        end.draft_tokens_executed = slot.stats.n_draft_tokens;
+        end.output_tokens_accepted = slot.stats.n_gen;
+        end.speculative_tokens_rejected = slot.stats.n_draft_tokens - slot.stats.n_draft_accepted;
+        moe_profiler->end_request(std::move(end));
+        moe_request_execution.erase(slot.task->request_instance_id);
+    }
+
     void destroy() {
+        if (moe_profiler != nullptr) {
+            if (ctx_tgt != nullptr) {
+                const llama_moe_profile_perf_data perf = llama_moe_profile_perf(ctx_tgt);
+                moe_profiler->record_context_perf(0, {
+                    perf.graph_execution_count,
+                    perf.synchronization_count,
+                    perf.d2h_bytes,
+                    perf.capture_time_us,
+                    perf.staging_ordinary_ram_peak_bytes,
+                });
+            }
+            if (ctx_dft != nullptr) {
+                const llama_moe_profile_perf_data perf = llama_moe_profile_perf(ctx_dft);
+                moe_profiler->record_context_perf(1, {
+                    perf.graph_execution_count,
+                    perf.synchronization_count,
+                    perf.d2h_bytes,
+                    perf.capture_time_us,
+                    perf.staging_ordinary_ram_peak_bytes,
+                });
+            }
+        }
         spec.reset();
         spec_init.reset();
 
@@ -1271,6 +1597,15 @@ private:
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
 
+        if (spec || ctx_dft) {
+            SRV_INF("speculative sequence removal: target = %d, draft = %d, target rs = %u, draft rs = %u, types = %zu\n",
+                    (int) ctx_tgt_seq_rm_type,
+                    (int) ctx_dft_seq_rm_type,
+                    ctx_tgt ? llama_n_rs_seq(ctx_tgt) : 0,
+                    ctx_dft ? llama_n_rs_seq(ctx_dft) : 0,
+                    params_base.speculative.types.size());
+        }
+
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
         } else {
@@ -1281,6 +1616,10 @@ private:
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+            return false;
+        }
+
+        if (!configure_moe_profiler(is_resume, spec_mtp)) {
             return false;
         }
 
@@ -1304,6 +1643,7 @@ private:
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
+                finish_moe_request(slot);
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
@@ -1763,6 +2103,12 @@ private:
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
             return false;
         }
+        if (moe_profiler != nullptr && task.tokens.has_mtmd) {
+            send_error(task,
+                    "moe_profile_unattributed_execution_unsupported: multimodal decode is not supported in v1",
+                    ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
@@ -1801,6 +2147,21 @@ private:
             }
         } else {
             slot.smpl.reset();
+        }
+
+        if (moe_profiler != nullptr) {
+            server_moe_profile::request_begin_record begin;
+            begin.request_id = task.params.oaicompat_cmpl_id;
+            begin.task_id = task.id;
+            begin.slot_id = slot.id;
+            begin.labels = task.params.expert_usage_labels;
+            const server_moe_profile::request_registration registration =
+                    moe_profiler->begin_request(std::move(begin), task.params.expert_usage);
+            task.request_instance_id = registration.request_instance_id;
+            task.expert_usage_sampled = registration.sampled_for_trace;
+            if (task.request_instance_id != 0) {
+                moe_request_execution.emplace(task.request_instance_id, moe_request_counts {});
+            }
         }
 
         // the per-request limit takes priority over the global one
@@ -2266,7 +2627,7 @@ private:
                         slot.task->id == id_parent ||
                         slot.task->id_parent == id_parent
                 )) {
-                    slot.release();
+                    slot.release("server_error");
                 }
             }
         };
@@ -2429,7 +2790,7 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
-                            slot.release();
+                            slot.release(task.cancel_terminal_status);
                             break;
                         }
                     }
@@ -2707,7 +3068,7 @@ private:
             } catch (const std::exception & e) {
                 SLT_ERR(slot, "got exception: %s\n", e.what());
                 send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                slot.release();
+                slot.release("server_error");
             }
         }
     }
@@ -2719,7 +3080,7 @@ private:
             } catch (const std::exception & e) {
                 SLT_ERR(*slot, "got exception: %s\n", e.what());
                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
-                slot->release();
+                slot->release("server_error");
             }
         }
     }
@@ -2728,7 +3089,7 @@ private:
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
-                slot.release();
+                slot.release("server_error");
             }
         }
     }
@@ -2888,7 +3249,7 @@ private:
                     // this check is redundant (for good)
                     // we should never get here, because generation should already stopped in process_token()
                     send_error(slot, "context shift is disabled", ERROR_TYPE_SERVER);
-                    slot.release();
+                    slot.release("server_error");
                     return;
                 }
 
@@ -2900,7 +3261,7 @@ private:
 
                 if (slot.task->is_parent() || slot.task->is_child()) {
                     send_error(slot, "context shift cannot be used for shared prompt", ERROR_TYPE_SERVER);
-                    slot.release();
+                    slot.release("server_error");
                     return;
                 }
 
@@ -2974,7 +3335,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.spec_disabled_by_acceptance ? 0 : slot.get_n_draft_max();
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -3142,7 +3503,7 @@ private:
 
                             slot.print_timings();
                             send_final_response(slot);
-                            slot.release();
+                            slot.release("completed");
 
                             return;
                         }
@@ -3150,7 +3511,7 @@ private:
                         // TODO: support memory-less logits computation
                         if (slot.task->need_logits() && !llama_get_memory(ctx_tgt)) {
                             send_error(slot, "the current context does not logits computation. skipping", ERROR_TYPE_SERVER);
-                            slot.release();
+                            slot.release("server_error");
                             return;
                         }
 
@@ -3162,7 +3523,7 @@ private:
                                                "size (current batch size: %d)",
                                                slot.task->n_tokens(), n_ubatch),
                                            ERROR_TYPE_SERVER);
-                                slot.release();
+                                slot.release("server_error");
                                 return;
                             }
 
@@ -3173,7 +3534,7 @@ private:
                                         "input (%d tokens) is larger than the max context size (%d tokens). skipping",
                                         slot.task->n_tokens(), slot.n_ctx),
                                     ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                                slot.release();
+                                slot.release("server_error");
                                 return;
                             }
                         } else {
@@ -3183,7 +3544,7 @@ private:
                                                          "tokens), try increasing it",
                                                          slot.task->n_tokens(), slot.n_ctx),
                                            ERROR_TYPE_EXCEED_CONTEXT_SIZE);
-                                slot.release();
+                                slot.release("server_error");
                                 return;
                             }
 
@@ -3472,7 +3833,7 @@ private:
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                             send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
-                            slot.release();
+                            slot.release("server_error");
                             return; // the slot is done, skip it entirely
                         }
 
@@ -3648,6 +4009,43 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        std::map<uint64_t, moe_request_counts> batch_moe_counts;
+        if (moe_profiler != nullptr) {
+            std::vector<server_moe_profile::token_meta> metadata;
+            metadata.reserve(batch_view.n_tokens);
+            for (int32_t i = 0; i < batch_view.n_tokens; ++i) {
+                const server_batch::token & submitted = batch.tokens[off + i];
+                server_slot * owner = get_slot_by_id(submitted.id_slot);
+                server_moe_profile::token_meta token;
+                token.position = batch_view.pos[i];
+                token.execution_phase = submitted.is_prompt ? server_moe_profile::phase::prefill :
+                        owner != nullptr && !owner->spec_draft.empty() ? server_moe_profile::phase::target_verify :
+                        server_moe_profile::phase::target_decode;
+                token.seq_ids.assign(batch_view.seq_id[i], batch_view.seq_id[i] + batch_view.n_seq_id[i]);
+                std::set<uint64_t> request_ids;
+                for (llama_seq_id seq_id : token.seq_ids) {
+                    server_slot * slot = get_slot_by_id(seq_id);
+                    if (slot == nullptr || !slot->task || slot->task->request_instance_id == 0) {
+                        continue;
+                    }
+                    request_ids.insert(slot->task->request_instance_id);
+                }
+                for (uint64_t request_instance_id : request_ids) {
+                    token.request_instance_ids.push_back(request_instance_id);
+                    moe_request_counts & counts = batch_moe_counts[request_instance_id];
+                    if (token.execution_phase == server_moe_profile::phase::target_decode) {
+                        counts.target_decode++;
+                    } else if (token.execution_phase == server_moe_profile::phase::target_verify) {
+                        counts.target_verify++;
+                    }
+                }
+                metadata.push_back(std::move(token));
+            }
+            if (!moe_profiler->set_batch_meta(ctx_tgt, std::move(metadata))) {
+                throw std::runtime_error("failed to attach MoE profiler metadata to target batch");
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -3685,7 +4083,7 @@ private:
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
                             send_error(slot, err);
-                            slot.release();
+                            slot.release("server_error");
 
                             // note: it's complicated to keep track of how much of the current batch has been
                             //       processed before the error occurred, so we simply clear the entire context
@@ -3709,6 +4107,11 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch_view.n_tokens, has_output);
+            for (const auto & item : batch_moe_counts) {
+                moe_request_counts & total = moe_request_execution[item.first];
+                total.target_decode += item.second.target_decode;
+                total.target_verify += item.second.target_verify;
+            }
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -3792,14 +4195,14 @@ private:
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch_view);
-                    slot.release();
+                    slot.release("completed");
                     slot.i_batch = -1;
                     return;
                 }
 
                 if (slot.task->type == SERVER_TASK_TYPE_RERANK) {
                     send_rerank(slot, batch_view);
-                    slot.release();
+                    slot.release("completed");
                     slot.i_batch = -1;
                     return;
                 }
@@ -3859,7 +4262,7 @@ private:
                 // release slot because of stop condition
                 slot.print_timings();
                 send_final_response(slot);
-                slot.release();
+                slot.release("completed");
 
                 return;
             }
@@ -3934,7 +4337,9 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                if (!common_speculative_accept(spec.get(), slot.id, accepted.size() - 1)) {
+                    throw std::runtime_error("failed to commit accepted speculative prefix");
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -3952,6 +4357,20 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+
+            const auto & draft_params = params_base.speculative.draft;
+            if (!slot.spec_disabled_by_acceptance && draft_params.acceptance_threshold > 0.0f &&
+                    slot.stats.n_draft_verif_steps >= (uint64_t) draft_params.acceptance_window &&
+                    slot.stats.n_draft_tokens > 0) {
+                const float acceptance = (float) slot.stats.n_draft_accepted / slot.stats.n_draft_tokens;
+                if (acceptance < draft_params.acceptance_threshold) {
+                    slot.spec_disabled_by_acceptance = true;
+                    SLT_INF(slot,
+                            "adaptive MTP disabled: acceptance %.5f below %.5f after %" PRIu64 " verification steps\n",
+                            (double) acceptance, (double) draft_params.acceptance_threshold,
+                            slot.stats.n_draft_verif_steps);
+                }
+            }
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {
@@ -3984,7 +4403,7 @@ private:
                 if (!process_token(result, slot)) {
                     slot.print_timings();
                     send_final_response(slot);
-                    slot.release();
+                    slot.release("completed");
 
                     return;
                 }
@@ -4208,6 +4627,9 @@ struct server_res_generator : server_res_spipe {
         if (!bypass_sleep) {
             queue_tasks.wait_until_no_sleep();
         }
+    }
+    ~server_res_generator() override {
+        rd.stop("client_disconnected");
     }
     void ok(const json & response_data) {
         status = 200;

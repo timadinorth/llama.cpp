@@ -206,6 +206,7 @@ struct server_response_reader {
     server_response & queue_results;
     size_t received_count = 0;
     bool cancelled = false;
+    std::string cancel_terminal_status = "cancelled";
     int polling_interval_seconds;
 
     // tracking generation state and partial tool calls
@@ -240,5 +241,5 @@ struct server_response_reader {
     // aggregate multiple results
     batch_response wait_for_all(const std::function<bool()> & should_stop);
 
-    void stop();
+    void stop(const std::string & terminal_status = "cancelled");
 };

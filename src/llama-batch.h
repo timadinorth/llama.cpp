@@ -50,6 +50,7 @@ struct llama_ubatch {
     llama_seq_id *  seq_id_unq; // [n_seqs_unq]       | s   | seq_id
     int32_t      *  seq_idx;    // [LLAMA_MAX_SEQ]    | -   | seq_idx
     int8_t       *  output;     // [n_tokens]         | i   | -
+    int32_t      *  source_idx; // [n_tokens]         | i   | index in the original logical batch
 
     struct data_t {
         std::vector<llama_token>    token;
@@ -60,6 +61,7 @@ struct llama_ubatch {
         std::vector<llama_seq_id>   seq_id_unq;
         std::vector<int32_t>        seq_idx;
         std::vector<int8_t>         output;
+        std::vector<int32_t>        source_idx;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -91,6 +93,8 @@ public:
 
     // the array of output indices in the order they were encountered during the ubatch splitting
     std::vector<int32_t> & get_out_ids();
+
+    void set_track_source_indices(bool value);
 
     // min/max positions of each sequence in the current ubatch
     llama_pos seq_pos_min(llama_seq_id seq_id) const;
@@ -166,6 +170,8 @@ private:
     std::vector<int32_t> out_ids;
 
     uint32_t n_used;
+
+    bool track_source_indices = false;
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;

@@ -10,6 +10,7 @@
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
+#include "server-moe-profile.h"
 
 
 enum server_task_type {
@@ -78,6 +79,9 @@ struct task_params {
     struct common_params_sampling sampling;
     struct common_params_speculative speculative;
 
+    common_moe_profile_mode expert_usage = COMMON_MOE_PROFILE_MODE_OFF;
+    server_moe_profile::workload_labels expert_usage_labels;
+
     // response formatting
     bool               verbose  = false;
     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;
@@ -135,6 +139,8 @@ struct task_result_state {
 
 struct server_task {
     int id = -1; // to be filled by server_queue
+    uint64_t request_instance_id = 0;
+    bool expert_usage_sampled = true;
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
@@ -142,6 +148,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+    std::string cancel_terminal_status = "cancelled";
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;

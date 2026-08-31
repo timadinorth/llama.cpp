@@ -174,6 +174,36 @@ static void test(void) {
 
     printf("test-arg-parser: test invalid usage\n\n");
 
+    {
+        common_params profile_params;
+        argv = {"llama-server", "--expert-usage", "summary"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), profile_params, LLAMA_EXAMPLE_SERVER));
+
+        argv = {
+            "llama-server", "--expert-usage", "trace", "--expert-usage-output", "/tmp/profile",
+            "--expert-usage-format", "jsonl", "--expert-usage-weights", "off",
+            "--expert-usage-sample-rate", "0.5", "--expert-usage-staging-buffers", "2",
+            "--expert-usage-model-fingerprint", "target=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        };
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), profile_params, LLAMA_EXAMPLE_SERVER));
+        assert(profile_params.moe_profile.mode == COMMON_MOE_PROFILE_MODE_TRACE);
+        assert(profile_params.moe_profile.format == COMMON_MOE_PROFILE_FORMAT_JSONL);
+        assert(!profile_params.moe_profile.weights);
+        assert(profile_params.moe_profile.sample_rate == 0.5);
+        assert(profile_params.moe_profile.staging_buffers == 2);
+        assert(profile_params.moe_profile.model_fingerprints.at("target") ==
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        common_params invalid_profile_params;
+        argv = {"llama-server", "--expert-usage", "trace", "--expert-usage-output", "/tmp/profile",
+                "--expert-usage-sample-rate", "1.1"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_profile_params, LLAMA_EXAMPLE_SERVER));
+
+        common_params invalid_fingerprint_params;
+        argv = {"llama-server", "--expert-usage-model-fingerprint", "target=not-a-hash"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), invalid_fingerprint_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     // missing value
     argv = {"binary_name", "-m"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -253,6 +283,26 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+
+    {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-threshold", "0.8", "--spec-draft-acceptance-window", "16"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+        assert(std::abs(adaptive_params.speculative.draft.acceptance_threshold - 0.8f) < 1e-6f);
+        assert(adaptive_params.speculative.draft.acceptance_window == 16);
+    }
+
+    for (const char * invalid : {"-0.1", "1.1", "nan"}) {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-threshold", invalid};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
+        common_params adaptive_params;
+        argv = {"binary_name", "--spec-draft-acceptance-window", "0"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive_params, LLAMA_EXAMPLE_SERVER));
+    }
 
     {
         common_params synth_params;

@@ -16,6 +16,7 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_moe_profile_state;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -116,6 +117,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
+    void set_mtp_qsa_mode(enum llama_mtp_qsa_mode mode);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -188,6 +190,10 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
+    bool moe_profile_configure(const llama_moe_profile_params * params);
+    bool moe_profile_set_batch_meta(const llama_moe_profile_token_meta * tokens, uint32_t n_tokens);
+    llama_moe_profile_perf_data moe_profile_perf() const;
 
     //
     // training
@@ -366,6 +372,8 @@ private:
 
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+
+    std::unique_ptr<llama_moe_profile_state> moe_profile;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

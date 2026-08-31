@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <stdexcept>
 
 // llama_kv_cache_msa
 
@@ -24,7 +25,8 @@ llama_kv_cache_msa::llama_kv_cache_msa(
            llama_swa_type   swa_type,
     const layer_filter_cb & filter,
     const layer_filter_cb & filter_idx,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+                 uint32_t   qsa_topk_reuse_width) :
     hparams_idx(model.hparams),
     n_stream(unified ? 1 : n_seq_max), n_seq_max(n_seq_max), n_pad(n_pad),
     n_swa(n_swa), swa_type(swa_type) {
@@ -47,11 +49,53 @@ llama_kv_cache_msa::llama_kv_cache_msa(
             model, hparams_idx, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max, n_pad,
             n_swa, swa_type, nullptr, filter_idx, reuse, nullptr);
+
+    if (qsa_topk_reuse_width > 0) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("failed to create QSA top-k reuse context");
+        }
+
+        qsa_topk_reuse = ggml_new_tensor_2d(
+                ctx.get(), GGML_TYPE_F32, qsa_topk_reuse_width, n_seq_max);
+        ggml_format_name(qsa_topk_reuse, "cache_mtp_qsa_topk_l%d", model.hparams.n_layer());
+
+        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        if (offload) {
+            buft = ggml_backend_dev_buffer_type(model.dev_layer(model.hparams.n_layer()));
+        }
+
+        ggml_backend_buffer_t buf = model.hparams.no_alloc
+            ? ggml_backend_buft_alloc_buffer(buft, 0)
+            : ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        if (!buf) {
+            throw std::runtime_error("failed to allocate QSA top-k reuse buffer");
+        }
+        if (model.hparams.no_alloc) {
+            qsa_topk_reuse->buffer = buf;
+        }
+
+        ggml_backend_buffer_clear(buf, 0);
+        LLAMA_LOG_INFO("%s: %10s QSA top-k reuse buffer size = %8.2f MiB\n", __func__,
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        qsa_topk_ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
 }
 
 void llama_kv_cache_msa::clear(bool data) {
     kv_base->clear(data);
     kv_idx ->clear(data);
+    if (data) {
+        for (auto & [_, buf] : qsa_topk_ctxs_bufs) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
 }
 
 bool llama_kv_cache_msa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -95,6 +139,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_msa::memory_breakdow
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_idx->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
+    }
+    for (const auto & [_, buf] : qsa_topk_ctxs_bufs) {
+        mb[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
     }
     return mb;
 }
@@ -175,7 +222,22 @@ llama_kv_cache * llama_kv_cache_msa::get_idx() const {
     return kv_idx.get();
 }
 
+ggml_tensor * llama_kv_cache_msa::get_qsa_topk_reuse() const {
+    return qsa_topk_reuse;
+}
+
 // llama_kv_cache_msa_context
+
+static std::vector<uint32_t> llama_kv_cache_msa_ns(const llama_kv_cache::slot_info_vec_t & sinfos) {
+    std::vector<uint32_t> res;
+    res.reserve(sinfos.size());
+
+    for (const auto & sinfo : sinfos) {
+        res.push_back(sinfo.s1 - sinfo.s0 + 1);
+    }
+
+    return res;
+}
 
 llama_kv_cache_msa_context::llama_kv_cache_msa_context(llama_memory_status status) :
     kv(nullptr), status(status) {}
@@ -183,6 +245,7 @@ llama_kv_cache_msa_context::llama_kv_cache_msa_context(llama_memory_status statu
 llama_kv_cache_msa_context::llama_kv_cache_msa_context(
         llama_kv_cache_msa * kv) :
     kv(kv),
+    ns_ubatch({ kv->get_idx()->get_n_stream() }),
     ctx_base(kv->get_base()->init_full()),
     ctx_idx (kv->get_idx ()->init_full()),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_idx->get_status())) {
@@ -204,6 +267,7 @@ llama_kv_cache_msa_context::llama_kv_cache_msa_context(
         slot_info_vec_t sinfos_idx,
         std::vector<llama_ubatch> ubatches) :
     kv(kv),
+    ns_ubatch(llama_kv_cache_msa_ns(sinfos_idx)),
     ubatches(std::move(ubatches)),
     // here we copy the ubatches. not sure if this is ideal
     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
@@ -257,6 +321,125 @@ const llama_kv_cache_context * llama_kv_cache_msa_context::get_idx() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_idx.get());
+}
+
+ggml_tensor * llama_kv_cache_msa_context::get_qsa_topk_reuse() const {
+    GGML_ASSERT(kv != nullptr);
+    return kv->get_qsa_topk_reuse();
+}
+
+uint32_t llama_kv_cache_msa_context::get_n_stream() const {
+    GGML_ASSERT(i_next < ns_ubatch.size());
+
+    return ns_ubatch[i_next];
+}
+
+void llama_kv_cache_msa_context::set_input_qsa(
+        ggml_tensor * cell_blk,
+        ggml_tensor * blk_cells,
+        ggml_tensor * blk_pos,
+        ggml_tensor * bias,
+        const llama_ubatch * ubatch,
+        uint32_t ratio,
+        bool blk_bias) const {
+    GGML_ASSERT(ratio > 0);
+    GGML_ASSERT(kv != nullptr);
+    GGML_ASSERT(ggml_backend_buffer_is_host(cell_blk->buffer));
+
+    const int64_t n_kv     = cell_blk->ne[0];
+    const int64_t n_ns     = cell_blk->ne[1];
+    const int64_t n_blocks = blk_pos->ne[0]/(4*n_ns);
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t r        = ratio;
+
+    GGML_ASSERT(n_tokens % n_ns == 0);
+    const int64_t n_tps = n_tokens/n_ns;
+
+    int32_t * dst_cell_blk  = (int32_t *) cell_blk->data;
+    int32_t * dst_blk_cells = (int32_t *) blk_cells->data;
+    int32_t * dst_blk_pos   = (int32_t *) blk_pos->data;
+    float   * dst_bias      = (float   *) bias->data;
+
+    for (int64_t sec = 0; sec < 4; ++sec) {
+        for (int64_t s = 0; s < n_ns; ++s) {
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                dst_blk_pos[sec*(n_blocks*n_ns) + s*n_blocks + b] = (int32_t) (b*r);
+            }
+        }
+    }
+
+    std::vector<int32_t> blk_of(n_kv);
+    std::vector<int32_t> filled(n_blocks);
+
+    for (int64_t s = 0; s < n_ns; ++s) {
+        const llama_seq_id seq_of_stream = ubatch->seq_id[s*n_tps][0];
+        const auto & cells = kv->get_idx()->get_cells(seq_of_stream);
+
+        int32_t * cur_cell_blk  = dst_cell_blk  + s*n_kv;
+        int32_t * cur_blk_cells = dst_blk_cells + s*(r*n_blocks);
+
+        std::fill(blk_of.begin(),  blk_of.end(), -1);
+        std::fill(filled.begin(),  filled.end(),   0);
+        std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+
+        bool oor = false;
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                continue;
+            }
+
+            const llama_pos p = cells.pos_get(j);
+            const int64_t   b = p/r;
+
+            if (b >= n_blocks) {
+                oor = true;
+                continue;
+            }
+
+            blk_of[j] = (int32_t) b;
+            cur_blk_cells[b*r + (p%r)] = (int32_t) j;
+            filled[b]++;
+        }
+
+        GGML_ASSERT((!blk_bias || !oor) && "qsa: cell position runs past the cell window");
+
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (blk_of[j] >= 0 && filled[blk_of[j]] < r && !blk_bias) {
+                blk_of[j] = -1;
+            }
+            cur_cell_blk[j] = blk_of[j] < 0 ? 0 : blk_of[j];
+        }
+
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const int64_t      i      = s*n_tps + ii;
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const llama_pos    q      = ubatch->pos[i];
+            const llama_pos tail_start = (q + 1)/r*r;
+
+            if (blk_bias) {
+                float * cur_blk_bias = dst_bias + i*n_blocks;
+
+                for (int64_t b = 0; b < n_blocks; ++b) {
+                    cur_blk_bias[b] = b*r >= tail_start ? 1e9f : (filled[b] < r ? -INFINITY : 0.0f);
+                }
+
+                continue;
+            }
+
+            float * cur_bias = dst_bias + i*n_kv;
+
+            for (int64_t j = 0; j < n_kv; ++j) {
+                float v = -INFINITY;
+
+                if (!cells.is_empty(j) && cells.seq_has(j, seq_id) && cells.pos_get(j) <= q) {
+                    v = cells.pos_get(j) >= tail_start ? 1e9f : (blk_of[j] < 0 ? -INFINITY : 0.0f);
+                }
+
+                cur_bias[j] = v;
+            }
+        }
+    }
 }
 
 uint32_t llama_kv_cache_msa_context::get_n_pos() const {

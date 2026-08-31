@@ -33,6 +33,17 @@ H120 coverage in `target_verify` versus an in-sample oracle H120 of 82.44%; refi
 representative MTP workload is therefore still required before replacing the deployed
 hot set.
 
+A broader 16-request diagnostic (four source files by count/explain/review/refactor)
+measured 60.79% coverage for the deployed H120, a 77.99% in-sample oracle, and 70.56%
+mean leave-one-task-out coverage for a refitted H120. That refit was materialized as a
+separate canary with byte-identical tensor layout and the same cold-Q3 type map, but was
+not adopted: moving experts between the higher-precision hot tier and lower-precision
+cold tier changed the continuation and reduced MTP acceptance from 0.885 to 0.646 on
+the saved code request, and from 0.792 to 0.521 on prose. The adaptive fallback behaved
+correctly, but throughput was lower. A residency refit must therefore be validated
+end-to-end and cannot be selected from routing coverage alone while precision and
+residency are coupled by the two-branch tensor layout.
+
 ## Build
 
 ```bash
